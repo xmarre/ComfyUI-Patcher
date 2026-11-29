@@ -22,10 +22,10 @@ jobs:
           set -euxo pipefail
           git config user.name "Overlay CI"
           git config user.email "overlay-ci@example.invalid"
-          git fetch origin refs/pull/14897/head:refs/heads/diagnostic-pr-14897
-          git fetch origin refs/pull/10841/head:refs/heads/diagnostic-pr-10841
-          test "$(git rev-parse diagnostic-pr-14897)" = "f462954bf980421048bb93caf10b77c12904a53c"
-          test "$(git rev-parse diagnostic-pr-10841)" = "4570cd673b17002980597291acd8a82467cadf84"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-typecheck-20261129:refs/heads/diagnostic-pr-14897
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-typecheck-20261129:refs/heads/diagnostic-pr-10841
+          test "$(git rev-parse diagnostic-pr-14897)" = "2800a052197161e81bd9ba3072128409bbeaec88"
+          test "$(git rev-parse diagnostic-pr-10841)" = "8a2609561aeef474e5ed240568b410409c9e235a"
           git merge --no-ff --no-edit diagnostic-pr-14897
           git merge --no-ff --no-edit diagnostic-pr-10841
           git submodule update --init --recursive
@@ -48,3 +48,26 @@ jobs:
           git status --short
       - name: Application typecheck
         run: pnpm typecheck
+      - name: Affected regression suites
+        run: >-
+          pnpm exec vitest run
+          src/platform/workflow/persistence/base/storageIO.test.ts
+          src/platform/workflow/persistence/base/workflowViewState.test.ts
+          src/platform/workflow/persistence/composables/useWorkflowPersistenceV2.test.ts
+          src/platform/workflow/persistence/stores/workflowDraftStoreV2.persistenceControl.test.ts
+          src/platform/workflow/persistence/stores/workflowDraftStoreV2.rollbackSafety.test.ts
+          src/platform/workflow/core/services/workflowService.test.ts
+          src/platform/workflow/core/services/workflowService.insertWorkflow.test.ts
+          src/platform/workflow/management/stores/workflowStore.persistence.test.ts
+          src/components/dialog/UnloadWindowConfirmDialog.test.ts
+          src/scripts/app.test.ts
+          src/composables/node/useNodeDragAndDrop.test.ts
+          src/platform/assets/integration/assetDrop.test.ts
+          src/renderer/core/clipboard/usePaste.test.ts
+          src/renderer/extensions/vueNodes/components/LGraphNode.test.ts
+          src/renderer/extensions/vueNodes/composables/useVueNodeDragAndDrop.test.ts
+          src/renderer/extensions/vueNodes/widgets/composables/useImageUploadWidget.test.ts
+          src/utils/eventUtils.test.ts
+          src/workbench/extensions/agent/AgentPanelRoot.test.ts
+      - name: Production build
+        run: pnpm build:dist
