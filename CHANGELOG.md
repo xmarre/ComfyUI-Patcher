@@ -3,6 +3,18 @@
 All notable changes to ComfyUI Patcher are documented here. Earlier release notes
 remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patcher/releases) page.
 
+## [0.1.29] - 2026-11-29
+
+### Fixed
+
+- Clean up generated frontend lockfile changes after dependency synchronization fails, before attempting to restore the previous checkout. The original dependency error remains visible, including when cleanup also fails.
+- Include bounded standard output and standard error in dependency failure diagnostics, including failed pnpm self-heal retries. This preserves compiler errors emitted to standard output.
+
+### Validation and limitations
+
+- [PR #81](https://github.com/xmarre/ComfyUI-Patcher/pull/81) passed [Windows CI](https://github.com/xmarre/ComfyUI-Patcher/actions/runs/46265406933): 87 Rust tests, seven Python tests, frontend build and Rust backend build.
+- The lockfile cleanup retains its existing safety restriction to lockfile-only worktree changes. Automatic checkout rollback does not rebuild the previous frontend dependency tree.
+
 ## [0.1.28] - 2026-11-11
 
 This release makes pull-request overlay changes transactional in ComfyUI Patcher. Users can select the final overlay stack before rebuilding a managed repository, including retiring several PRs already merged upstream or changing dependent stacked PRs together.
