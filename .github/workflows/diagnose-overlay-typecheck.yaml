@@ -1,0 +1,50 @@
+name: Diagnose frontend overlay stack typecheck
+on:
+  push:
+    branches: [diagnostic/frontend-stack-typecheck-20261129]
+permissions:
+  contents: read
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Comfy-Org/ComfyUI_frontend
+          ref: '465847b09d298377442aab9dd7514d793826b8d2'
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Materialize pinned overlay stack
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git config user.name "Overlay CI"
+          git config user.email "overlay-ci@example.invalid"
+          git fetch origin refs/pull/14897/head:refs/heads/diagnostic-pr-14897
+          git fetch origin refs/pull/10841/head:refs/heads/diagnostic-pr-10841
+          test "$(git rev-parse diagnostic-pr-14897)" = "f462954bf980421048bb93caf10b77c12904a53c"
+          test "$(git rev-parse diagnostic-pr-10841)" = "4570cd673b17002980597291acd8a82467cadf84"
+          git merge --no-ff --no-edit diagnostic-pr-14897
+          git merge --no-ff --no-edit diagnostic-pr-10841
+          git submodule update --init --recursive
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          node --version
+          pnpm --version
+          if ! pnpm install --frozen-lockfile; then
+            pnpm install --no-frozen-lockfile
+          fi
+          git status --short
+      - name: Application typecheck
+        run: pnpm typecheck
