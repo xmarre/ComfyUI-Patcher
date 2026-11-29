@@ -392,7 +392,7 @@ pub async fn execute_dependency_sync(plan: &DependencyPlan) -> AppResult<()> {
                 step.phase,
                 step.strategy,
                 retry_output.status,
-                String::from_utf8_lossy(&retry_output.stderr)
+                dependency_failure_output(&retry_output.stdout, &retry_output.stderr)
             )));
         }
 
@@ -401,7 +401,7 @@ pub async fn execute_dependency_sync(plan: &DependencyPlan) -> AppResult<()> {
             step.phase,
             step.strategy,
             output.status,
-            String::from_utf8_lossy(&output.stderr)
+            dependency_failure_output(&output.stdout, &output.stderr)
         )));
     }
     Ok(())
@@ -618,6 +618,37 @@ Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@vue/compiler-sfc'"#;
         let message = dependency_failure_output(&huge_output, b"");
         assert!(message.contains("[earlier output truncated]"));
         assert!(message.len() < 25_000);
+    }
+
+    #[tokio::test]
+    async fn execute_dependency_sync_reports_stdout_from_failed_command() {
+        let root = std::env::temp_dir().join(format!(
+            "comfyui-patcher-dependency-diagnostics-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("before"), "old\n").unwrap();
+        std::fs::write(root.join("after"), "stdout-diagnostic-marker\n").unwrap();
+        let plan = DependencyPlan {
+            strategy: "test".to_owned(),
+            reason: "test".to_owned(),
+            steps: vec![DependencyStep {
+                phase: "build".to_owned(),
+                strategy: "test".to_owned(),
+                command: "git".to_owned(),
+                args: ["diff", "--no-index", "--no-color", "before", "after"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                cwd: root.to_string_lossy().into_owned(),
+                reason: "test".to_owned(),
+            }],
+        };
+        let result = execute_dependency_sync(&plan).await;
+        let _ = std::fs::remove_dir_all(root);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("stdout:"));
+        assert!(message.contains("stdout-diagnostic-marker"));
     }
 
     #[tokio::test]
