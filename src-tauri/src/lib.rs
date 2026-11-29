@@ -310,6 +310,21 @@ async fn cleanup_frontend_dependency_artifacts(
     Ok(())
 }
 
+// Finish generated-lockfile cleanup before attempting checkpoint rollback,
+// including when the dependency install or build failed.
+async fn finish_dependency_sync_with_cleanup(
+    dependency_result: AppResult<()>,
+    cleanup: impl std::future::Future<Output = AppResult<()>>,
+) -> AppResult<()> {
+    match (dependency_result, cleanup.await) {
+        (Ok(()), result) => result,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(cleanup_error)) => Err(AppError::Dependency(format!(
+            "{error}; additionally failed to clean up frontend dependency artifacts: {cleanup_error}"
+        ))),
+    }
+}
+
 async fn discover_repositories_for_installation(
     state: &AppState,
     installation: &Installation,
@@ -2587,7 +2602,7 @@ async fn apply_repo_tracking_state_with_override_mode(
             )
             .await?;
         } else {
-            maybe_sync_dependencies_with_override_mode(
+            let dependency_result = maybe_sync_dependencies_with_override_mode(
                 state,
                 app,
                 operation_id,
@@ -2597,14 +2612,17 @@ async fn apply_repo_tracking_state_with_override_mode(
                 sync_dependencies,
                 override_mode,
             )
-            .await?;
-            cleanup_frontend_dependency_artifacts(
-                state,
-                app,
-                operation_id,
-                repo,
-                path,
-                sync_dependencies,
+            .await;
+            finish_dependency_sync_with_cleanup(
+                dependency_result,
+                cleanup_frontend_dependency_artifacts(
+                    state,
+                    app,
+                    operation_id,
+                    repo,
+                    path,
+                    sync_dependencies,
+                ),
             )
             .await?;
         }
@@ -9420,6 +9438,87 @@ async fn shutdown_managed_installations(state: AppState) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod frontend_dependency_cleanup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_sync_restores_generated_lockfile_before_checkpoint_switch() {
+        struct TempRepo(PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let repo = TempRepo(std::env::temp_dir().join(format!(
+            "comfyui-patcher-frontend-rollback-{}",
+            uuid::Uuid::new_v4()
+        )));
+        std::fs::create_dir_all(&repo.0).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo.0)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-b", "patcher/stack"]);
+        git(&["config", "user.name", "Patcher Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let lockfile = repo.0.join("pnpm-lock.yaml");
+        std::fs::write(&lockfile, "old lockfile\n").unwrap();
+        git(&["add", "pnpm-lock.yaml"]);
+        git(&["commit", "-m", "old"]);
+        let old_head = git(&["rev-parse", "HEAD"]);
+        std::fs::write(&lockfile, "new lockfile\n").unwrap();
+        git(&["add", "pnpm-lock.yaml"]);
+        git(&["commit", "-m", "new"]);
+        std::fs::write(&lockfile, "generated lockfile\n").unwrap();
+        assert!(switch_branch(&repo.0, "patcher/stack", Some(&old_head))
+            .await
+            .is_err());
+
+        let result = finish_dependency_sync_with_cleanup(
+            Err(AppError::Dependency("compiler failed".to_owned())),
+            async {
+                assert_eq!(
+                    restore_frontend_lockfile_artifacts(&repo.0).await?,
+                    vec!["pnpm-lock.yaml".to_owned()]
+                );
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("compiler failed"));
+        switch_branch(&repo.0, "patcher/stack", Some(&old_head))
+            .await
+            .unwrap();
+        assert_eq!(git(&["rev-parse", "HEAD"]), old_head);
+        assert!(git(&["status", "--porcelain"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_sync_retains_cleanup_error_without_hiding_primary_error() {
+        let result = finish_dependency_sync_with_cleanup(
+            Err(AppError::Dependency("compiler failed".to_owned())),
+            async { Err(AppError::Git("cleanup failed".to_owned())) },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(result.contains("compiler failed"));
+        assert!(result.contains("cleanup failed"));
+    }
 }
 
 #[cfg(test)]
