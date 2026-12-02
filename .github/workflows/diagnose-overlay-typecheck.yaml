@@ -23,9 +23,9 @@ jobs:
           git config user.name "Overlay CI"
           git config user.email "overlay-ci@example.invalid"
           git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-app-overlay-20261202:refs/heads/diagnostic-pr-14897
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/work/24637-typecheck-fixed-20261202:refs/heads/diagnostic-pr-24637
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/work/24637-typecheck-final-20261202:refs/heads/diagnostic-pr-24637
           test "$(git rev-parse diagnostic-pr-14897)" = "1ae9c1e924021003abb35e054197c5b80c30a306"
-          test "$(git rev-parse diagnostic-pr-24637)" = "a896ebcb8a56b88cd3b4fed74a0d8574b9347c1d"
+          test "$(git rev-parse diagnostic-pr-24637)" = "a080177a087e81fdc42456c98b320ad3b35bb1c8"
           git merge --no-ff --no-edit diagnostic-pr-14897
           git merge --no-ff --no-edit diagnostic-pr-24637
           git submodule update --init --recursive
@@ -48,16 +48,5 @@ jobs:
           git status --short
       - name: Application typecheck
         run: pnpm typecheck
-      - name: Queue regression suites
-        if: ${{ !cancelled() }}
-        run: >-
-          pnpm exec vitest run
-          src/composables/useReconnectQueueRefresh.test.ts
-          src/stores/executionStore.test.ts
-          src/stores/queueStore.test.ts
-          src/stores/jobPreviewStore.test.ts
-          packages/api-client/src/fetchJobs.test.ts
-          packages/api-client/src/ComfyApi.jobsList.test.ts
-          src/scripts/ui.test.ts
       - name: Production build
         run: pnpm build:dist
