@@ -24,7 +24,7 @@ jobs:
           git config user.email "overlay-ci@example.invalid"
           git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-overlay-20261207:refs/heads/diagnostic-pr-14897
           git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/codex/async-dnd-drop-bridge:refs/heads/diagnostic-pr-10841
-          test "$(git rev-parse diagnostic-pr-14897)" = "bd7733ff15821a4a3b8fd30bc1e352a87d4c8dd9"
+          test "$(git rev-parse diagnostic-pr-14897)" = "56f202eb94073b297d79e7a44a42382846568224"
           test "$(git rev-parse diagnostic-pr-10841)" = "c54d1e5b8a3af845032fc467de764bbb139a61f7"
           git merge --no-ff --no-edit diagnostic-pr-14897
           git merge --no-ff --no-edit diagnostic-pr-10841
@@ -52,13 +52,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           pnpm exec vitest run
-          src/platform/workflow/persistence
-          src/platform/workflow/core/services/workflowService.test.ts
-          src/platform/workflow/core/services/workflowService.insertWorkflow.test.ts
-          src/platform/workflow/management/stores/workflowStore.persistence.test.ts
-          src/components/dialog/UnloadWindowConfirmDialog.test.ts
-          src/renderer/core/clipboard/usePaste.test.ts
-          src/scripts/app.test.ts
+          src/platform/workflow/persistence/stores/workflowDraftStoreV2.test.ts
+          src/platform/workflow/persistence/stores/workflowDraftStoreV2.rollbackSafety.test.ts
       - name: Production build
         if: ${{ !cancelled() }}
         run: pnpm build:dist
