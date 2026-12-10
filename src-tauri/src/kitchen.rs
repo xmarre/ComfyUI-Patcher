@@ -2,7 +2,7 @@ use crate::errors::{AppError, AppResult};
 use crate::execution::{output_command, stream_command};
 use crate::git::rev_parse;
 use crate::models::{
-    Installation, KitchenRuntimeProbe, ManagedRepo, MaterializationStatus, RepoKind,
+    Installation, KitchenBuildSettings, KitchenRuntimeProbe, ManagedRepo, MaterializationStatus, RepoKind,
     RepoMaterializationState,
 };
 use crate::util::now_rfc3339;
@@ -11,46 +11,7 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_KITCHEN_REPO_URL: &str = "https://github.com/Comfy-Org/comfy-kitchen";
 
-// pip's isolated PEP 517 subprocesses inherit this environment. WSL --exec
-// bypasses interactive shell initialization, so conda CUDA wheels are otherwise
-// invisible when Ubuntu's /usr/bin/nvcc (often CUDA 11.x) appears first in PATH.
-// Keep execution in the exact installation Python without a shell or git changes.
-const KITCHEN_WHEEL_CUDA_BOOTSTRAP: &str = r#"
-import os
-import pathlib
-import re
-import runpy
-import subprocess
-import sys
-import sysconfig
-
-def select_managed_cuda():
-    if not sys.platform.startswith("linux"):
-        return
-    site_paths = {sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}
-    for site_path in sorted(path for path in site_paths if path):
-        root = pathlib.Path(site_path) / "nvidia" / "cu13"
-        nvcc = root / "bin" / "nvcc"
-        if not nvcc.is_file():
-            continue
-        result = subprocess.run(
-            [str(nvcc), "-V"], capture_output=True, text=True, check=True
-        )
-        match = re.search(r"release\s+(\d+)\.(\d+)", result.stdout)
-        if match is None or tuple(map(int, match.groups())) < (12, 8):
-            continue
-        # The toolkit installed alongside the selected Python takes precedence
-        # over stale system CUDA_HOME/PATH for this one managed wheel build.
-        os.environ["CUDA_HOME"] = str(root)
-        os.environ["CUDACXX"] = str(nvcc)
-        os.environ["PATH"] = str(root / "bin") + os.pathsep + os.environ.get("PATH", "")
-        print(f"Patcher Kitchen CUDA toolkit: {root} ({match.group(0)})", flush=True)
-        return
-
-select_managed_cuda()
-sys.argv = ["pip", *sys.argv[1:]]
-runpy.run_module("pip", run_name="__main__", alter_sys=True)
-"#;
+const KITCHEN_BUILD_SCRIPT: &str = include_str!("managed_kitchen_build.py");
 
 const KITCHEN_DISTRIBUTION_NAME: &str = "comfy-kitchen";
 
@@ -59,6 +20,11 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import pathlib
+import sys
+
+# Keep the managed environment's site directories and exclude the working directory.
+sys.path = [path for path in sys.path if path and pathlib.Path(path).resolve() != pathlib.Path.cwd()]
 
 result = {
     "distributionPresent": False,
@@ -97,8 +63,12 @@ except Exception as exc:
 
 try:
     module = importlib.import_module("comfy_kitchen")
-    result["importOk"] = True
     result["moduleLocation"] = getattr(module, "__file__", None)
+    if result["distributionPresent"]:
+        expected = pathlib.Path(dist.locate_file("comfy_kitchen/__init__.py"))
+        if expected.is_file() and pathlib.Path(module.__file__).resolve() != expected.resolve():
+            raise ImportError("import resolved outside the installed comfy-kitchen distribution")
+    result["importOk"] = True
 except Exception as exc:
     result["importError"] = repr(exc)
 
@@ -119,14 +89,6 @@ print(h.hexdigest())
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KitchenBuildPlan {
-    pub python_exe: String,
-    pub cwd: String,
-    pub wheel_dir_arg: String,
-    pub build_args: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KitchenInstallPlan {
     pub python_exe: String,
     pub cwd: String,
@@ -142,26 +104,34 @@ pub fn default_kitchen_path(installation: &Installation) -> PathBuf {
         .join("comfy-kitchen")
 }
 
-pub fn plan_kitchen_wheel_build(
+fn build_visibility(installation: &Installation) -> AppResult<String> {
+    let visibility: Vec<_> = installation
+        .launch_profile.as_ref()
+        .and_then(|profile| profile.env.as_ref())
+        .into_iter()
+        .flat_map(|env| env.iter())
+        .filter(|(key, _)| matches!(key.as_str(), "CUDA_VISIBLE_DEVICES" | "CUDA_DEVICE_ORDER" | "NVIDIA_VISIBLE_DEVICES"))
+        .collect();
+    Ok(serde_json::to_string(&visibility.into_iter().collect::<std::collections::BTreeMap<_, _>>())?)
+}
+
+fn plan_kitchen_wheel_build(
     installation: &Installation,
-    repo_path: &Path,
-    wheel_dir_arg: &str,
-) -> KitchenBuildPlan {
-    KitchenBuildPlan {
-        python_exe: installation.python_exe.clone(),
-        cwd: repo_path.to_string_lossy().to_string(),
-        wheel_dir_arg: wheel_dir_arg.to_string(),
-        build_args: vec![
-            "-c".to_string(),
-            KITCHEN_WHEEL_CUDA_BOOTSTRAP.to_string(),
-            "--verbose".to_string(),
-            "wheel".to_string(),
-            "--no-deps".to_string(),
-            "--wheel-dir".to_string(),
-            wheel_dir_arg.to_string(),
-            ".".to_string(),
-        ],
-    }
+    wheel_dir: &str,
+    head: &str,
+    settings: &KitchenBuildSettings,
+    installed_key: Option<&str>,
+) -> AppResult<Vec<String>> {
+    Ok(vec![
+        "-".to_string(),
+        "wheel".to_string(),
+        wheel_dir.to_string(),
+        head.to_string(),
+        installation.id.clone(),
+        serde_json::to_string(settings)?,
+        build_visibility(installation)?,
+        installed_key.unwrap_or_default().to_string(),
+    ])
 }
 
 pub fn plan_kitchen_wheel_install(
@@ -281,8 +251,9 @@ async fn file_sha256(
 pub async fn materialize_kitchen_project(
     installation: &Installation,
     repo: &ManagedRepo,
+    settings: &KitchenBuildSettings,
     mut progress: impl FnMut(String),
-) -> AppResult<RepoMaterializationState> {
+) -> AppResult<(RepoMaterializationState, KitchenRuntimeProbe)> {
     if !matches!(repo.kind, RepoKind::Kitchen) {
         return Err(AppError::InvalidInput(
             "Kitchen project materialization requires a kitchen repository".to_string(),
@@ -298,17 +269,44 @@ pub async fn materialize_kitchen_project(
     let build_id = uuid::Uuid::new_v4().to_string();
     let build_root = repo_path.join(".patcher-build");
     let build_dir = build_root.join(&build_id);
-    std::fs::create_dir_all(&build_dir)?;
+    match std::fs::create_dir(&build_root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(&build_root)?;
+            if !metadata.is_dir() || build_root.canonicalize()?.parent() != Some(repo_path.canonicalize()?.as_path()) {
+                return Err(AppError::Conflict("unsafe Kitchen wheel staging directory".to_string()));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::create_dir(&build_dir)?;
 
     // Keep build artifacts inside the managed checkout and pass relative argv to the
     // managed Python. This remains valid for native Windows paths, WSL UNC paths, and
     // paths containing spaces because execution.rs preserves argv through wsl --exec.
     let wheel_dir_arg = format!(".patcher-build/{build_id}");
     let result = async {
-        let build = plan_kitchen_wheel_build(installation, repo_path, &wheel_dir_arg);
+        let previous = repo.materialization_state.as_ref();
+        let installed = if !settings.clean_rebuild {
+            if let Some(state) = previous.filter(|state| state.build_identity_sha256.is_some()) {
+                let probe = probe_kitchen_runtime(installation).await?;
+                installed_wheel_matches(state, &probe).then_some((state, probe))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let build = plan_kitchen_wheel_build(
+            installation,
+            &wheel_dir_arg,
+            &head_sha,
+            settings,
+            installed.as_ref().and_then(|(state, _)| state.build_identity_sha256.as_deref()),
+        )?;
         let started = Instant::now();
         let mut last_native_update = None;
-        let output = stream_command(&build.python_exe, &build.build_args, repo_path, |line| {
+        let output = stream_command(&installation.python_exe, &build, repo_path, KITCHEN_BUILD_SCRIPT.as_bytes(), |line| {
             let native_update = line.starts_with('[')
                 && (line.contains("Building ") || line.contains("Linking "));
             let phase_update = [
@@ -341,6 +339,25 @@ pub async fn materialize_kitchen_project(
                 "building Comfy Kitchen source wheel before installation",
                 &output,
             ));
+        }
+
+        let build_identity_sha256 = match std::fs::read_to_string(build_dir.join("identity")) {
+            Ok(identity) if valid_sha256(&identity) => Some(identity),
+            Ok(_) => return Err(AppError::Dependency("invalid Kitchen build identity".to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if rev_parse(repo_path, "HEAD").await?.as_deref() != Some(head_sha.as_str()) {
+            return Err(AppError::Conflict("Kitchen source revision changed during wheel preparation".to_string()));
+        }
+        if let Some((state, probe)) = installed {
+            if build_identity_sha256.is_some() && state.build_identity_sha256 == build_identity_sha256 {
+                let mut state = state.clone();
+                state.materialized_head_sha = Some(head_sha);
+                state.status = MaterializationStatus::Current;
+                state.last_error = None;
+                return Ok((state, probe));
+            }
         }
 
         let wheel = one_built_wheel(&build_dir)?;
@@ -380,7 +397,8 @@ pub async fn materialize_kitchen_project(
             }
         }
 
-        Ok(RepoMaterializationState {
+        Ok((RepoMaterializationState {
+            build_identity_sha256,
             materialized_head_sha: Some(head_sha),
             installed_version: probe.installed_version.clone(),
             installed_origin: probe
@@ -392,7 +410,7 @@ pub async fn materialize_kitchen_project(
             status: MaterializationStatus::Current,
             last_materialized_at: Some(now_rfc3339()),
             last_error: None,
-        })
+        }, probe))
     }
     .await;
 
@@ -405,6 +423,40 @@ pub async fn materialize_kitchen_project(
         let _ = std::fs::remove_dir(&build_root);
     }
     result
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub async fn manage_build_cache(installation: &Installation, action: &str) -> AppResult<serde_json::Value> {
+    let args = ["-", "cache", &installation.id, action].map(str::to_string);
+    let output = stream_command(
+        &installation.python_exe,
+        &args,
+        Path::new(&installation.comfy_root),
+        KITCHEN_BUILD_SCRIPT.as_bytes(),
+        |_| {},
+    ).await?;
+    if !output.status.success() {
+        return Err(command_failure("managing the Kitchen build cache", &output));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let last = stdout.lines().last().unwrap_or_default();
+    Ok(serde_json::from_str(last)?)
+}
+
+fn installed_wheel_matches(state: &RepoMaterializationState, probe: &KitchenRuntimeProbe) -> bool {
+    probe.distribution_present
+        && probe.import_ok
+        && state.installed_version.is_some()
+        && state.installed_version == probe.installed_version
+        && state.installed_record_sha256.is_some()
+        && state.installed_record_sha256 == probe.record_sha256
+        && state.installed_origin.is_some()
+        && state.installed_origin == probe.direct_url
+        && state.artifact_sha256.is_some()
+        && state.artifact_sha256 == probe.direct_url_sha256
 }
 
 pub fn runtime_identity_matches(
@@ -429,6 +481,7 @@ pub fn evaluate_materialization(
         .materialization_state
         .clone()
         .unwrap_or(RepoMaterializationState {
+            build_identity_sha256: None,
             materialized_head_sha: None,
             installed_version: None,
             installed_origin: None,
@@ -514,6 +567,7 @@ pub fn failed_materialization_state(
     error: &str,
 ) -> RepoMaterializationState {
     let mut state = previous.cloned().unwrap_or(RepoMaterializationState {
+        build_identity_sha256: None,
         materialized_head_sha: None,
         installed_version: None,
         installed_origin: None,
@@ -642,6 +696,7 @@ mod tests {
             changed_files: vec![],
             dependency_state: None,
             materialization_state: Some(RepoMaterializationState {
+                build_identity_sha256: None,
                 materialized_head_sha: Some("abc".to_string()),
                 installed_version: Some("0.2.33".to_string()),
                 installed_origin: Some("file:///wheel.whl".to_string()),
@@ -662,22 +717,14 @@ mod tests {
         let installation = installation();
         let build = plan_kitchen_wheel_build(
             &installation,
-            Path::new("/opt/comfy-kitchen"),
             ".patcher-build/test",
-        );
-        assert_eq!(build.python_exe, installation.python_exe);
-        assert_eq!(
-            build.build_args,
-            vec![
-                "-c",
-                KITCHEN_WHEEL_CUDA_BOOTSTRAP,
-                "wheel",
-                "--no-deps",
-                "--wheel-dir",
-                ".patcher-build/test",
-                "."
-            ]
-        );
+            "abc",
+            &KitchenBuildSettings::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(&build[..5], &["-", "wheel", ".patcher-build/test", "abc", "i"]);
+        assert_eq!(&build[6..], &["{}", ""]);
         let install = plan_kitchen_wheel_install(
             &installation,
             Path::new("/opt/comfy-kitchen"),

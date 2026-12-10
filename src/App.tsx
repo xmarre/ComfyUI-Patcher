@@ -1,3 +1,4 @@
+import { KitchenBuildSettingsPanel } from "./components/KitchenBuildSettings";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { api } from "./api";
@@ -1797,6 +1798,7 @@ export default function App() {
               </div>
               {renderRepoActionPreview(kitchenActionPreview)}
               {kitchenPreviewError ? <div className="muted">{kitchenPreviewError}</div> : null}
+              <KitchenBuildSettingsPanel key={selectedInstallation.id} installationId={selectedInstallation.id} />
 
               <div className="preview">
                 <div className="row between repo-preview-header">

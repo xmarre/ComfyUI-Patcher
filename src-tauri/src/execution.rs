@@ -1,7 +1,7 @@
 use regex::RegexBuilder;
 use std::path::Path;
 use std::process::{Output, Stdio};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use tokio::process::{Child, Command};
@@ -121,12 +121,16 @@ pub async fn stream_command(
     program: &str,
     args: &[String],
     cwd: &Path,
+    input: &[u8],
     mut on_line: impl FnMut(&str),
 ) -> std::io::Result<Output> {
     let mut command = build_command(program, args, Some(cwd))?;
     configure_hidden_output_command(&mut command);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin.write_all(input).await?;
+    drop(stdin);
     let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
     let mut stdout_tail = Vec::new();
