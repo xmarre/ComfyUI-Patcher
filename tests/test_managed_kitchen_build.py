@@ -314,7 +314,10 @@ class IsolatedWheelIntegration(unittest.TestCase):
             settings = {"architectureMode": "upstream"}
             # The fixture has no GPU backend. Give it a fixed toolchain identity
             # to exercise the exact source/dependency wheel-cache contract.
-            with patch.object(BUILD, "toolchain_inputs", side_effect=lambda *args: args[3]):
+            with (
+                patch.object(BUILD, "toolchain_inputs", side_effect=lambda *args: args[3]),
+                patch.object(BUILD, "cuda_setup_policy", return_value=(None, True)),
+            ):
                 BUILD.build_from_snapshot(repo, revision, snapshot, dist, root, workspace, settings, env, "")
                 first = next(dist.glob("*.whl"))
                 first_digest = BUILD.file_digest(first)

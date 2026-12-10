@@ -229,12 +229,19 @@ def cuda_setup_policy(setup):
         return None, False
     platform_name = "WINDOWS" if os.name == "nt" else "LINUX"
     name = f"DEFAULT_CUDA_ARCHS_{platform_name}"
+    reusable = any(
+        isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "LOCAL_BUILD_INPUTS_VERSION" for target in node.targets)
+        and isinstance(node.value, ast.Constant)
+        and type(node.value.value) is int and node.value.value == 1
+        for node in syntax.body
+    )
     for node in ast.walk(syntax):
         if (isinstance(node, ast.Assign)
                 and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
                 and isinstance(node.value, ast.Constant)
                 and isinstance(node.value.value, str)):
-            return node.value.value, NATIVE_DIRECTORY_VARIABLE in source
+            return node.value.value, reusable
     return None, False
 
 
@@ -634,7 +641,8 @@ def toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets):
         if Path(path).name in ("setup.py", "pyproject.toml", "MANIFEST.in", "setup.cfg", "CMakeLists.txt")
         or path.endswith(".cmake")
     }
-    paths = [cuda_root, *host_paths, Path(sysconfig.get_path("include")), Path(sysconfig.get_path("platinclude"))]
+    paths = [cuda_root, *host_paths, Path(sysconfig.get_path("include")),
+             Path(sysconfig.get_path("platinclude")), Path(sys.base_prefix) / "libs"]
     try:
         files = fingerprint_paths(paths)
         return fingerprint([
@@ -1020,7 +1028,7 @@ def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, setting
 
     signature = toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets) if dep_key else None
     signature_env = env.copy()
-    key = fingerprint([SCHEMA, signature, source_digest(snapshot)]) if signature else None
+    key = fingerprint([SCHEMA, signature, source_digest(snapshot)]) if signature and native_control else None
     force = settings.get("cleanRebuild", False)
     if force:
         env.pop("COMFY_CUDA_COMPILER_LAUNCHER", None)
