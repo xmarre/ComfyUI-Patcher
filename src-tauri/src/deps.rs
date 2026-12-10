@@ -528,8 +528,27 @@ fn looks_like_broken_pnpm_dependency_graph(stdout: &[u8], stderr: &[u8]) -> bool
     })
 }
 
+/// Apply the same source-build policy when no managed Kitchen override exists.
+/// Already protected steps use the same bootstrap with their Kitchen version.
+fn dependency_execution_args(step: &DependencyStep) -> Vec<String> {
+    if step.strategy == "requirements"
+        && step.args.iter().map(String::as_str).eq(["-m", "pip", "install", "-r", "requirements.txt"])
+    {
+        let mut args = vec![
+            "-c".to_string(),
+            MANAGED_KITCHEN_PIP_BOOTSTRAP.to_string(),
+            String::new(),
+        ];
+        args.extend_from_slice(&step.args[2..]);
+        args
+    } else {
+        step.args.clone()
+    }
+}
+
 async fn execute_dependency_step(step: &DependencyStep) -> AppResult<Output> {
-    let output = output_command(&step.command, &step.args, Some(Path::new(&step.cwd))).await?;
+    let args = dependency_execution_args(step);
+    let output = output_command(&step.command, &args, Some(Path::new(&step.cwd))).await?;
     if output.status.success() {
         return Ok(output);
     }
@@ -741,5 +760,10 @@ Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@vue/compiler-sfc'"#;
         assert_eq!(&step.args[2..], ["0.2.40", "install", "-r", "requirements.txt"]);
         assert_eq!(plan.steps[0].args[0], "-m");
         assert!(step.reason.contains("preserving the source-managed Comfy Kitchen"));
+        assert_eq!(dependency_execution_args(step), step.args);
+        let ordinary = dependency_execution_args(&plan.steps[0]);
+        assert_eq!(ordinary[0], "-c");
+        assert_eq!(ordinary[1], MANAGED_KITCHEN_PIP_BOOTSTRAP);
+        assert_eq!(&ordinary[2..], ["", "install", "-r", "requirements.txt"]);
     }
 }
