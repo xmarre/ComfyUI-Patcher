@@ -31,8 +31,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Test Kitchen requirement protection
-        run: python -m unittest discover -s tests -p test_managed_kitchen_pip.py -v
+      - name: Test Kitchen build orchestration and dependency protection
+        run: python -m unittest discover -s tests -p 'test_managed_kitchen*.py' -v
 
       - name: Test Rust backend
         run: cargo test --manifest-path src-tauri/Cargo.toml

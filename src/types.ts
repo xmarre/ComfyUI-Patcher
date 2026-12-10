@@ -580,6 +580,7 @@ export interface KitchenBuildSettings {
 export interface KitchenBuildCacheStatus {
   location: string;
   compilerBytes: number;
+  compilerVersion: string | null;
   wheelBytes: number;
   lastBuild: string[] | null;
 }

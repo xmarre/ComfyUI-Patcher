@@ -1,5 +1,12 @@
 """Build a Kitchen wheel in the managed interpreter's execution environment."""
 
+import sys
+
+# The script runs from the managed checkout. Its modules come from the trusted
+# interpreter before any build backend is invoked in a separate process.
+if __name__ == "__main__" and sys.path and not sys.path[0]:
+    sys.path.pop(0)
+
 import ast
 import contextlib
 import hashlib
@@ -11,7 +18,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import sysconfig
 import tempfile
 import time
@@ -20,7 +26,15 @@ import zipfile
 
 
 SCHEMA = "v1"
+REPORT = []
 NATIVE_DIRECTORY_VARIABLE = "COMFY_KITCHEN_NATIVE_BUILD_DIR"
+CCACHE_VERSION = "4.13.6"
+CCACHE_RELEASES = {
+    ("linux", "x86_64"): ("linux-x86_64-musl-static.tar.xz", "156ec57c5198cc849d92834023d09910b83dc5504c6cf405d09e6ae7b208a3e5"),
+    ("linux", "aarch64"): ("linux-aarch64-musl-static.tar.xz", "2098d561e4a8e36bd06a29aedce53ea90c7e365f9573a93d91c230efbf96a958"),
+    ("win32", "x86_64"): ("windows-x86_64.zip", "3d7cebb05850ad704e197b3f1d3f0f924ab6c9fdfc561578e146184fe9d89380"),
+    ("win32", "aarch64"): ("windows-aarch64.zip", "bec01846b06d6d87bf35eda50544d7c8bf9b9a4859f218417a7081aa45d7fd47"),
+}
 ARCHITECTURE = re.compile(r"[0-9]{2,3}[af]?(?:-real|-virtual)?")
 VISIBILITY = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES")
 INHERITED_FLAGS = re.compile(
@@ -35,7 +49,12 @@ class CacheUnavailable(Exception):
     pass
 
 
+class SnapshotUnsupported(CacheUnavailable):
+    pass
+
+
 def log(message):
+    REPORT.append(message)
     print(f"Patcher Kitchen {message}", flush=True)
 
 
@@ -127,9 +146,13 @@ def cache_lock(root):
 
 
 def atomic_json(path, value):
+    atomic_text(path, encoded(value))
+
+
+def atomic_text(path, value):
     pending = path.with_name(f"{path.name}-{uuid.uuid4().hex}")
     try:
-        pending.write_bytes(encoded(value))
+        pending.write_bytes(value.encode() if isinstance(value, str) else value)
         pending.replace(path)
     finally:
         pending.unlink(missing_ok=True)
@@ -166,6 +189,8 @@ def select_managed_cuda(env):
         candidate = Path(candidate)
     if not candidate.is_file():
         return None, None, None
+    if os.name == "nt" and home and candidate == Path(home) / "bin" / suffix:
+        env["PATH"] = str(candidate.parent) + os.pathsep + env.get("PATH", "")
     return candidate.absolute(), Path(home).absolute() if home else candidate.absolute().parent.parent, cuda_version(candidate)
 
 
@@ -229,15 +254,26 @@ def auto_targets(devices, upstream):
 
 
 def nvcc_supports(nvcc, targets, env):
-    try:
-        arch = set(re.findall(r"compute_[0-9]+[af]?", output([nvcc, "--list-gpu-arch"], env=env, timeout=8).decode()))
-        code = set(re.findall(r"sm_[0-9]+[af]?", output([nvcc, "--list-gpu-code"], env=env, timeout=8).decode()))
-    except (OSError, UnicodeError, subprocess.SubprocessError):
-        return False
+    # NVCC 13.0 lists 120 but omits both 120a and 120f. Validate the actual
+    # driver invocation without launching a compiler or requiring a GPU.
+    flags = []
     for target in targets:
         name, _, suffix = target.partition("-")
-        if f"compute_{name}" not in arch or (suffix != "virtual" and f"sm_{name}" not in code):
-            return False
+        images = []
+        if suffix != "virtual":
+            images.append(f"sm_{name}")
+        if suffix != "real":
+            images.append(f"compute_{name}")
+        flags.append(f"--generate-code=arch=compute_{name},code=[{','.join(images)}]")
+    try:
+        with tempfile.TemporaryDirectory(prefix="patcher-cuda-probe-") as directory:
+            source = Path(directory) / "probe.cu"
+            source.write_text("__global__ void arch_probe() {}\n")
+            output([nvcc, "--dryrun", *flags, "--compile", source,
+                    "--output-file", source.with_suffix(".obj" if os.name == "nt" else ".o")],
+                   env=env, timeout=12)
+    except (OSError, subprocess.SubprocessError):
+        return False
     return True
 
 
@@ -296,10 +332,12 @@ def automatic_jobs():
     return max(1, jobs)
 
 
-def checkout_manifest(repo, revision, prefix="", entries=None):
+def checkout_manifest(repo, revision, prefix="", entries=None, submodules=None):
     """List regular tracked files, checking each submodule against its gitlink."""
     if entries is None:
         entries = {}
+    if submodules is None:
+        submodules = {}
     manifest = output(["git", "ls-tree", "-rz", "--full-tree", revision], repo)
     for record in manifest.split(b"\0"):
         if not record:
@@ -320,20 +358,22 @@ def checkout_manifest(repo, revision, prefix="", entries=None):
                 node = node.parent
             if not (submodule / ".git").exists() or current_head(submodule) != oid:
                 raise ValueError(f"Kitchen submodule {relative} does not match the selected source")
-            checkout_manifest(submodule, oid, f"{relative}/", entries)
+            submodules[relative] = oid
+            checkout_manifest(submodule, oid, f"{relative}/", entries, submodules)
         elif kind == "blob" and mode in ("100644", "100755"):
             entries[relative] = (repo, mode, oid)
         else:
-            raise CacheUnavailable(f"source snapshot does not support Git mode {mode} at {relative}")
-    return entries
+            raise SnapshotUnsupported(f"source contains Git mode {mode} at {relative}")
+    return entries, submodules
 
 
 def current_head(repo):
     return output(["git", "rev-parse", "HEAD"], repo).decode("ascii").strip()
 
 
-def source_digest(entries):
-    return fingerprint({path: (mode, oid) for path, (_, mode, oid) in entries.items()})
+def source_digest(snapshot):
+    entries, submodules = snapshot
+    return fingerprint([{path: (mode, oid) for path, (_, mode, oid) in entries.items()}, submodules])
 
 
 def write_blobs(source, repo, blobs):
@@ -377,7 +417,9 @@ def file_stamp(path):
 def sync_source(workspace, entries):
     source = private_dir(workspace / "source")
     index = workspace / "source.json"
-    previous = json.loads(index.read_bytes()) if index.is_file() else {}
+    previous = json.loads(index.read_bytes()) if index.is_file() and not link_or_junction(index) else {}
+    if os.name == "nt" and len({path.casefold() for path in entries}) != len(entries):
+        raise ValueError("the Kitchen source tree contains paths that collide on Windows")
     extras = False
     for path in sorted(source.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         relative = path.relative_to(source).as_posix()
@@ -407,7 +449,22 @@ def sync_source(workspace, entries):
         path: [oid, mode, file_stamp(source / path)] for path, (_, mode, oid) in entries.items()
     }
     atomic_json(index, current)
+    last_build = workspace / "native-built"
+    if last_build.is_file():
+        last_output = last_build.stat().st_mtime_ns
+        # A clock reset or a coarse timestamp can make a changed file appear
+        # older than its object; Ninja cannot detect a change in that case.
+        extras |= any(current[path][2][1] <= last_output for blobs in updates.values()
+                      for path, _, _ in blobs)
     return source, extras or previous.keys() != current.keys()
+
+
+def verify_staged_source(workspace, entries):
+    index = json.loads((workspace / "source.json").read_bytes())
+    source = workspace / "source"
+    for path in entries:
+        if file_stamp(source / path) != index[path][2]:
+            raise ValueError(f"build backend changed a tracked Kitchen input: {path}")
 
 
 def project_requirements(source):
@@ -415,17 +472,20 @@ def project_requirements(source):
         import tomllib
     except ModuleNotFoundError:
         from pip._vendor import tomli as tomllib
-    with (source / "pyproject.toml").open("rb") as stream:
+    config_path = source / "pyproject.toml"
+    if not config_path.is_file():
+        raise SnapshotUnsupported("source revision has no pyproject.toml")
+    with config_path.open("rb") as stream:
         config = tomllib.load(stream)
     build = config.get("build-system", {})
     project = config.get("project", {})
     if (build.get("build-backend") != "setuptools.build_meta" or build.get("backend-path")
             or project.get("name") != "comfy-kitchen" or not project.get("version")
             or project.get("dynamic")):
-        raise CacheUnavailable("revision has a custom build backend or dynamic metadata")
+        raise SnapshotUnsupported("revision has a custom build backend or dynamic metadata")
     requirements = build.get("requires")
     if not isinstance(requirements, list) or not requirements or not all(isinstance(item, str) for item in requirements):
-        raise CacheUnavailable("revision has no supported build dependency declaration")
+        raise SnapshotUnsupported("revision has no supported build dependency declaration")
     return requirements
 
 
@@ -440,7 +500,18 @@ def env_python(directory):
 def isolated_environment(root, source, env):
     """Resolve build dependencies to exact wheels, then install into a dedicated venv."""
     requirements = project_requirements(source)
+    if env.get("PIP_BUILD_CONSTRAINT"):
+        raise CacheUnavailable("build constraints require pip's standard isolated resolver")
     python_identity = interpreter_identity()
+    # Installer configuration belongs to dependency resolution. Installing the
+    # already resolved wheels must never inherit an external target or prefix.
+    isolated_base = {
+        key: value for key, value in env.items()
+        if not key.startswith("PIP_") and key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE")
+    }
+    isolated_base["PIP_CONFIG_FILE"] = os.devnull
+    isolated_base["PYTHONNOUSERSITE"] = "1"
+    isolated_base["PYTHONDONTWRITEBYTECODE"] = "1"
     with tempfile.TemporaryDirectory(prefix="dependencies-", dir=root) as download:
         download = Path(download)
         for _ in range(3):
@@ -449,19 +520,24 @@ def isolated_environment(root, source, env):
             dependencies = {wheel.name: file_digest(wheel) for wheel in wheels}
             key = fingerprint([python_identity, dependencies])
             directory = root / f"python-{key}"
-            if not directory.exists():
+            manifest = root / f"python-{key}.json"
+            if directory.exists() and (link_or_junction(directory) or not directory.is_dir()):
+                raise CacheUnavailable("unsafe isolated Kitchen build environment")
+            if directory.is_dir() and (not manifest.is_file() or link_or_junction(manifest)
+                                       or fingerprint(fingerprint_paths([directory])) != manifest.read_text()):
+                remove_cache_directory(directory)
+            if not directory.is_dir():
                 try:
-                    run([sys.executable, "-m", "venv", directory], env=env)
+                    run([sys.executable, "-m", "venv", directory], env=isolated_base)
                     pip_python(env_python(directory), ["install", "--quiet", "--no-index",
-                                                       "--no-deps", "--force-reinstall", *wheels], env=env)
+                                                       "--no-deps", "--force-reinstall", *wheels], env=isolated_base)
+                    atomic_text(manifest, fingerprint(fingerprint_paths([directory])))
                 except BaseException:
                     shutil.rmtree(directory, ignore_errors=True)
                     raise
             if link_or_junction(directory) or not env_python(directory).is_file():
                 raise CacheUnavailable("invalid isolated Kitchen build environment")
-            isolated = env.copy()
-            isolated.pop("PYTHONPATH", None)
-            isolated.pop("PYTHONHOME", None)
+            isolated = isolated_base.copy()
             isolated["VIRTUAL_ENV"] = str(directory)
             isolated["PYTHONNOUSERSITE"] = "1"
             isolated["PATH"] = str(env_python(directory).parent) + os.pathsep + isolated.get("PATH", "")
@@ -477,7 +553,7 @@ print(json.dumps(build_meta.get_requires_for_build_wheel()))
             combined = list(dict.fromkeys([*requirements, *extra]))
             if combined == requirements:
                 log("isolated build dependencies: " + ", ".join(dependencies))
-                return env_python(directory), isolated, key
+                return env_python(directory), isolated, fingerprint([key, manifest.read_text()])
             requirements = combined
             for wheel in wheels:
                 wheel.unlink()
@@ -522,11 +598,15 @@ def toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets):
             or any(env.get(name) for name in (
                 "ROCM_HOME", "ROCM_PATH", "HIP_PATH", "COMFY_KITCHEN_BUILD_HIP",
                 "CC", "CXX", "CUDAHOSTCXX", "CMAKE_TOOLCHAIN_FILE", "CMAKE_PREFIX_PATH",
+                "CFLAGS", "CXXFLAGS", "LDFLAGS", "CUDAFLAGS", "GCC_EXEC_PREFIX", "COMPILER_PATH",
                 "CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "LIBRARY_PATH",
                 "LD_LIBRARY_PATH", "LD_PRELOAD", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
+                "COMFY_CUDA_COMPILER_LAUNCHER", "COMFY_CXX_COMPILER_LAUNCHER",
             ))
             or any(shutil.which(name, path=env.get("PATH")) for name in ("amdclang++", "hipcc", "rocm-sdk"))
             or Path("/opt/rocm").exists()):
+        return None
+    if cuda_root.resolve() in (Path("/"), Path("/usr"), Path("/usr/local")):
         return None
     host = [shutil.which(name, path=env.get("PATH")) for name in ("gcc", "g++", "cc", "c++", "ld", "as")]
     if not all(host):
@@ -545,8 +625,10 @@ def toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets):
         if Path(path).name in ("setup.py", "pyproject.toml", "MANIFEST.in", "setup.cfg", "CMakeLists.txt")
         or path.endswith(".cmake")
     }
-    paths = [cuda_root, Path("/usr/include"), Path("/usr/lib/gcc"), Path("/usr/lib") / sysconfig.get_config_var("MULTIARCH"),
-             Path(sysconfig.get_path("include")), Path(sysconfig.get_path("platinclude")), Path("/etc/ld.so.cache")]
+    multiarch = sysconfig.get_config_var("MULTIARCH") or f"{platform.machine()}-linux-gnu"
+    paths = [cuda_root, Path("/usr/include"), Path("/usr/local/include"), Path("/usr/lib/gcc"),
+             Path("/usr/lib") / multiarch, Path(sysconfig.get_path("include")),
+             Path(sysconfig.get_path("platinclude")), Path("/etc/ld.so.cache")]
     try:
         files = fingerprint_paths(paths)
         return fingerprint([
@@ -602,7 +684,7 @@ def configure_architectures(env, mode, custom, setup, nvcc, cuda_root, version):
 
 
 def ccache_environment(root, env, settings, source, signature):
-    launcher = shutil.which("ccache", path=env.get("PATH"))
+    launcher = find_ccache(root, env)
     if not settings.get("compilerCache", True):
         log("compiler cache disabled")
         return None
@@ -610,9 +692,8 @@ def ccache_environment(root, env, settings, source, signature):
         log("compiler cache unavailable; install ccache 4.13.6 or newer in the managed execution environment")
         return None
     try:
-        banner = output([launcher, "--version"], timeout=8).decode()
-        match = re.search(r"ccache version (\d+)\.(\d+)\.(\d+)", banner)
-        if not match or tuple(map(int, match.groups())) < (4, 13, 6):
+        version = ccache_version(launcher)
+        if not version or version < (4, 13, 6):
             log("compiler cache unavailable; ccache 4.13.6 or newer is required for this CUDA build")
             return None
         directory = private_dir(root / "ccache")
@@ -633,13 +714,75 @@ def ccache_environment(root, env, settings, source, signature):
         output([launcher, "--show-stats"], env=candidate, timeout=10)
         env.clear()
         env.update(candidate)
-        env["COMFY_CUDA_COMPILER_LAUNCHER"] = launcher
-        env["COMFY_CXX_COMPILER_LAUNCHER"] = launcher
-        log(f"compiler cache {match.group(0)} at {directory}, limit {settings.get('compilerCacheGiB', 32)} GiB")
+        # CMake interprets backslashes in several generated paths and treats
+        # semicolons as list separators. The executable itself is a single argv.
+        env["COMFY_CUDA_COMPILER_LAUNCHER"] = Path(launcher).as_posix()
+        env["COMFY_CXX_COMPILER_LAUNCHER"] = Path(launcher).as_posix()
+        log(f"ccache {'.'.join(map(str, version))} at {directory}, limit {settings.get('compilerCacheGiB', 32)} GiB")
         return launcher
     except (OSError, CacheUnavailable, subprocess.SubprocessError, ValueError) as error:
         log(f"compiler cache unavailable: {error}")
         return None
+
+
+def managed_ccache(root):
+    return root / "tools" / ("ccache.exe" if os.name == "nt" else "ccache")
+
+
+def find_ccache(root, env):
+    managed = managed_ccache(root)
+    if managed.is_file() and not link_or_junction(managed.parent) and not link_or_junction(managed):
+        return managed
+    return shutil.which("ccache", path=env.get("PATH"))
+
+
+def ccache_version(launcher):
+    if launcher is None:
+        return None
+    try:
+        banner = output([launcher, "--version"], timeout=8).decode()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"ccache version (\d+)\.(\d+)\.(\d+)", banner)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def install_ccache(root):
+    from urllib.request import urlopen
+    import tarfile
+
+    machine = platform.machine().lower()
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    release = CCACHE_RELEASES.get((sys.platform, machine))
+    if release is None:
+        raise ValueError("the managed ccache installer does not support this platform")
+    suffix, expected_sha = release
+    name = f"ccache-{CCACHE_VERSION}-{suffix}"
+    url = f"https://github.com/ccache/ccache/releases/download/v{CCACHE_VERSION}/{name}"
+    tools = private_dir(root / "tools")
+    destination = managed_ccache(root)
+    with tempfile.TemporaryDirectory(prefix="ccache-", dir=tools) as temporary:
+        temporary = Path(temporary)
+        archive = temporary / name
+        with urlopen(url, timeout=30) as response:
+            data = response.read(32 * 1024 ** 2 + 1)
+        if len(data) > 32 * 1024 ** 2 or hashlib.sha256(data).hexdigest() != expected_sha:
+            raise ValueError("ccache release archive SHA-256 verification failed")
+        archive.write_bytes(data)
+        executable = temporary / destination.name
+        if suffix.endswith(".zip"):
+            with zipfile.ZipFile(archive) as zipped:
+                member, = [item for item in zipped.namelist() if item.rsplit("/", 1)[-1] == destination.name]
+                executable.write_bytes(zipped.read(member))
+        else:
+            with tarfile.open(archive, "r:xz") as tar:
+                member, = [item for item in tar.getmembers() if item.name.rsplit("/", 1)[-1] == destination.name and item.isfile()]
+                with tar.extractfile(member) as binary, executable.open("wb") as target:
+                    shutil.copyfileobj(binary, target)
+            executable.chmod(0o700)
+        if ccache_version(executable) != tuple(map(int, CCACHE_VERSION.split("."))):
+            raise ValueError("the verified ccache binary could not run in this installation")
+        executable.replace(destination)
 
 
 def validate_wheel(path):
@@ -652,6 +795,18 @@ def validate_wheel(path):
     if name != "comfy-kitchen" or tags.isdisjoint(sys_tags()):
         raise ValueError(f"incompatible Kitchen wheel {path.name}")
     with zipfile.ZipFile(path) as wheel:
+        names = wheel.namelist()
+        if len(set(names)) != len(names) or any(
+            name.startswith("/") or "\\" in name or ".." in name.split("/")
+            for name in names
+        ):
+            raise ValueError(f"invalid paths in Kitchen wheel {path.name}")
+        records = [name for name in names if name.endswith(".dist-info/RECORD")]
+        if len(records) != 1:
+            raise ValueError(f"missing or ambiguous RECORD in Kitchen wheel {path.name}")
+        prefix = records[0].removesuffix("RECORD")
+        if not {prefix + "WHEEL", prefix + "METADATA", "comfy_kitchen/__init__.py"}.issubset(names):
+            raise ValueError(f"missing distribution metadata in Kitchen wheel {path.name}")
         broken = wheel.testzip()
         if broken:
             raise ValueError(f"invalid wheel archive member {broken}")
@@ -691,6 +846,7 @@ def trim_wheels(cache, limit, keep):
             continue
         manifest = directory / "artifact.json"
         if not manifest.is_file() or link_or_junction(manifest):
+            remove_cache_directory(directory)
             continue
         size = sum(path.stat().st_size for path in directory.iterdir() if path.is_file() and not link_or_junction(path))
         entries.append((manifest.stat().st_mtime_ns, size, directory))
@@ -725,8 +881,11 @@ def publish_wheel(cache, key, wheel, settings):
 def existing_workspace(root):
     pointer = root / "workspace.json"
     if pointer.is_file() and not link_or_junction(pointer):
-        name = json.loads(pointer.read_bytes())
-        if re.fullmatch(r"workspace-[a-f0-9]{32}", name):
+        try:
+            name = json.loads(pointer.read_bytes())
+        except (OSError, ValueError):
+            name = None
+        if isinstance(name, str) and re.fullmatch(r"workspace-[a-f0-9]{32}", name):
             workspace = root / name
             if workspace.is_dir() and not link_or_junction(workspace):
                 if not (workspace / "in-progress").exists():
@@ -739,13 +898,54 @@ def existing_workspace(root):
     return workspace
 
 
-def capture_source(repo, revision, entries):
-    if current_head(repo) != revision or source_digest(checkout_manifest(repo, revision)) != source_digest(entries):
+def capture_source(repo, revision, snapshot):
+    if current_head(repo) != revision or checkout_manifest(repo, revision) != snapshot:
         raise ValueError("Kitchen source revision or submodules changed during the build")
 
 
-def build_from_snapshot(repo, revision, entries, dist, root, workspace, settings, env, installed_key):
+def clone_source(repo, revision, destination):
+    # Keep Git metadata for projects whose version/backend depends on it.
+    # All modules come from their existing local repositories at pinned SHAs.
+    run(["git", "clone", "--quiet", "--shared", "--no-checkout", "--", repo, destination])
+    run(["git", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", revision], destination)
+    for record in output(["git", "ls-tree", "-rz", "--full-tree", revision], repo).split(b"\0"):
+        if record.startswith(b"160000 commit "):
+            metadata, relative = record.split(b"\t", 1)
+            path = relative.decode("utf-8")
+            child = repo / path
+            child_revision = metadata.split()[-1].decode("ascii")
+            if not (child / ".git").exists() or current_head(child) != child_revision:
+                raise ValueError(f"Kitchen submodule {path} moved before the build")
+            clone_source(child, child_revision, destination / path)
+
+
+def build_with_git_metadata(repo, revision, dist, settings, env):
+    if settings.get("architectureMode") == "custom":
+        raise ValueError("custom CUDA targets require a supported Kitchen build declaration")
+    with tempfile.TemporaryDirectory(prefix="patcher-kitchen-") as directory:
+        source = Path(directory) / "source"
+        clone_source(repo, revision, source)
+        select_managed_cuda(env)
+        env.pop(NATIVE_DIRECTORY_VARIABLE, None)
+        if settings.get("architectureMode") == "upstream":
+            env.pop("COMFY_CUDA_ARCHS", None)
+        if settings.get("cleanRebuild"):
+            env.pop("COMFY_CUDA_COMPILER_LAUNCHER", None)
+            env.pop("COMFY_CXX_COMPILER_LAUNCHER", None)
+        pip_python(sys.executable, ["--verbose", "wheel", "--no-deps", "--no-cache-dir",
+                                   "--wheel-dir", dist, "."], cwd=source, env=env)
+        if current_head(repo) != revision:
+            raise ValueError("Kitchen source revision changed during wheel preparation")
+        wheels = list(dist.glob("*.whl"))
+        if len(wheels) != 1:
+            raise ValueError(f"expected exactly one Kitchen wheel, found {len(wheels)}")
+        validate_wheel(wheels[0])
+
+
+def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, settings, env, installed_key):
+    entries, _ = snapshot
     source, structure_changed = sync_source(workspace, entries)
+    project_requirements(source)
     nvcc, cuda_root, version = select_managed_cuda(env)
     python = sys.executable
     dep_key = None
@@ -754,6 +954,7 @@ def build_from_snapshot(repo, revision, entries, dist, root, workspace, settings
             python, env, dep_key = isolated_environment(root, source, env)
         except (OSError, ValueError, CacheUnavailable, subprocess.SubprocessError) as error:
             log(f"managed build dependency resolution unavailable; using ordinary PEP 517 isolation ({type(error).__name__})")
+    verify_staged_source(workspace, entries)
     if shutil.which("ninja", path=env.get("PATH")) and not env.get("CMAKE_GENERATOR"):
         # Native Windows can use Ninja only when the MSVC toolchain is already set.
         if os.name != "nt" or shutil.which("cl", path=env.get("PATH")):
@@ -771,10 +972,13 @@ def build_from_snapshot(repo, revision, entries, dist, root, workspace, settings
         log("native job limit controlled by this Kitchen revision")
 
     signature = toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets) if dep_key else None
-    key = fingerprint([SCHEMA, signature, source_digest(entries)]) if signature else None
+    key = fingerprint([SCHEMA, signature, source_digest(snapshot)]) if signature else None
     force = settings.get("cleanRebuild", False)
+    if force:
+        env.pop("COMFY_CUDA_COMPILER_LAUNCHER", None)
+        env.pop("COMFY_CXX_COMPILER_LAUNCHER", None)
     if key and key == installed_key and not force:
-        capture_source(repo, revision, entries)
+        capture_source(repo, revision, snapshot)
         (dist / "identity").write_text(key)
         log("the verified installed wheel already matches these build inputs")
         return
@@ -784,7 +988,7 @@ def build_from_snapshot(repo, revision, entries, dist, root, workspace, settings
             wheels = private_dir(root / "wheels")
             hit = cached_wheel(wheels, key) if not force else None
             if hit is not None:
-                capture_source(repo, revision, entries)
+                capture_source(repo, revision, snapshot)
                 shutil.copyfile(hit, dist / hit.name)
                 (dist / "identity").write_text(key)
                 log(f"completed wheel cache hit: {hit.name}")
@@ -805,7 +1009,7 @@ def build_from_snapshot(repo, revision, entries, dist, root, workspace, settings
         else:
             log("reusing native CMake workspace")
         env[NATIVE_DIRECTORY_VARIABLE] = str(private_dir(native))
-        stamp.write_text(signature)
+        atomic_text(stamp, signature)
     else:
         log("using fresh native build state")
 
@@ -830,7 +1034,10 @@ def build_from_snapshot(repo, revision, entries, dist, root, workspace, settings
     found = list(dist.glob("*.whl"))
     if len(found) != 1:
         raise ValueError(f"expected exactly one Kitchen wheel, found {len(found)}")
-    capture_source(repo, revision, entries)
+    capture_source(repo, revision, snapshot)
+    verify_staged_source(workspace, entries)
+    if NATIVE_DIRECTORY_VARIABLE in env:
+        (workspace / "native-built").touch()
     validate_wheel(found[0])
     if key:
         (dist / "identity").write_text(key)
@@ -844,36 +1051,55 @@ def build_from_snapshot(repo, revision, entries, dist, root, workspace, settings
 def build(repo, revision, dist, installation, settings, visibility, installed_key):
     env = os.environ.copy()
     env.update({key: value for key, value in visibility.items() if key in VISIBILITY})
-    entries = checkout_manifest(repo, revision)
-    capture_source(repo, revision, entries)
+    env.setdefault("SOURCE_DATE_EPOCH", "315532800")
     try:
-        root = cache_root(installation, repo)
-        with cache_lock(root):
-            workspace = existing_workspace(root)
-            active = workspace / "in-progress"
-            active.touch(exist_ok=False)
+        snapshot = checkout_manifest(repo, revision)
+        if current_head(repo) != revision:
+            raise ValueError("Kitchen source revision changed before the build")
+        with contextlib.ExitStack() as stack:
             try:
-                build_from_snapshot(repo, revision, entries, dist, root, workspace, settings, env, installed_key)
-            except BaseException:
-                # The last compiler might have left an output without a valid
-                # Ninja record. Keep the workspace isolated from all retries.
-                raise
+                root = cache_root(installation, repo)
+                stack.enter_context(cache_lock(root))
+                workspace = existing_workspace(root)
+            except (OSError, CacheUnavailable) as error:
+                log(f"persistent workspace unavailable; using a fresh workspace ({error})")
             else:
-                active.unlink()
-    except CacheUnavailable as error:
-        if any(dist.glob("*.whl")) or (dist / "identity").exists():
-            raise
-        log(f"persistent workspace unavailable; attempting a fresh build ({error})")
+                active = workspace / "in-progress"
+                active.touch(exist_ok=False)
+                started = time.monotonic()
+                try:
+                    build_from_snapshot(repo, revision, snapshot, dist, root, workspace, settings, env, installed_key)
+                    active.unlink()
+                except SnapshotUnsupported:
+                    active.unlink(missing_ok=True)
+                    raise
+                except CacheUnavailable as error:
+                    if any(dist.glob("*.whl")) or (dist / "identity").exists():
+                        raise
+                    log(f"persistent workspace unavailable; using a fresh workspace ({error})")
+                else:
+                    return
+                finally:
+                    log(f"wheel preparation took {time.monotonic() - started:.1f}s")
+                    try:
+                        atomic_json(root / "last-build.json", REPORT[-40:])
+                    except OSError:
+                        pass
         with tempfile.TemporaryDirectory(prefix="patcher-kitchen-") as directory:
-            build_from_snapshot(repo, revision, entries, dist, None, Path(directory), settings, env, "")
+            build_from_snapshot(repo, revision, snapshot, dist, None, Path(directory), settings, env, "")
+    except SnapshotUnsupported as error:
+        log(f"using a fresh Git workspace with standard PEP 517 isolation ({error})")
+        build_with_git_metadata(repo, revision, dist, settings, env)
 
 
 def manage_cache(repo, installation, action):
     root = cache_root(installation, repo)
-    if action not in ("status", "clear-wheels", "clear-compiler"):
+    if action not in ("status", "clear-wheels", "clear-compiler", "install-compiler"):
         raise ValueError(f"unknown Kitchen cache action {action!r}")
     buckets = {"clear-wheels": "wheels", "clear-compiler": "ccache"}
     with cache_lock(root):
+        if action == "install-compiler":
+            install_ccache(root)
         if action in buckets:
             remove_cache_directory(root / buckets[action])
         sizes = {}
@@ -884,7 +1110,14 @@ def manage_cache(repo, installation, action):
                     if item.is_file() and not link_or_junction(item))
                 if path.is_dir() and not link_or_junction(path) else 0
             )
-        return {"location": str(root), "compilerBytes": sizes["ccache"], "wheelBytes": sizes["wheels"]}
+        report = root / "last-build.json"
+        last = json.loads(report.read_bytes()) if report.is_file() and not link_or_junction(report) else None
+        launcher = find_ccache(root, os.environ)
+        version = ccache_version(launcher)
+        return {
+            "location": str(root), "compilerBytes": sizes["ccache"], "wheelBytes": sizes["wheels"],
+            "lastBuild": last, "compilerVersion": ".".join(map(str, version)) if version else None,
+        }
 
 
 def main():

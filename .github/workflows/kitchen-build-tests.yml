@@ -1,0 +1,28 @@
+name: Kitchen build tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  native-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare fixture toolchain
+        run: |
+          python -m pip install cmake ninja
+          python -m pip download --only-binary=:all: --dest "$RUNNER_TEMP/kitchen-wheelhouse" setuptools wheel
+          XDG_CACHE_HOME="$RUNNER_TEMP" python src-tauri/src/managed_kitchen_build.py cache 7d583a79-5ae3-42fa-a9be-cf7e80295599 install-compiler
+      - name: Test build lifecycle, wheel reuse, Ninja and ccache
+        run: |
+          export KITCHEN_TEST_CMAKE="$(command -v cmake)"
+          export KITCHEN_TEST_NINJA="$(command -v ninja)"
+          export KITCHEN_TEST_WHEELHOUSE="$RUNNER_TEMP/kitchen-wheelhouse"
+          export KITCHEN_TEST_CCACHE="$RUNNER_TEMP/comfyui-patcher/kitchen/v1/7d583a79-5ae3-42fa-a9be-cf7e80295599/tools/ccache"
+          python -m unittest discover -s tests -p 'test_managed_kitchen*.py' -v

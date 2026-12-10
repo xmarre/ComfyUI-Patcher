@@ -5152,7 +5152,7 @@ async fn manage_kitchen_build_cache(
     installation_id: String,
     action: String,
 ) -> Result<serde_json::Value, String> {
-    if !matches!(action.as_str(), "status" | "clear-wheels" | "clear-compiler") {
+    if !matches!(action.as_str(), "status" | "clear-wheels" | "clear-compiler" | "install-compiler") {
         return Err("unknown Kitchen cache action".to_string());
     }
     let lock = state.installation_lock(&installation_id).await;

@@ -16,10 +16,12 @@ const KITCHEN_BUILD_SCRIPT: &str = include_str!("managed_kitchen_build.py");
 const KITCHEN_DISTRIBUTION_NAME: &str = "comfy-kitchen";
 
 const KITCHEN_PROBE_SCRIPT: &str = r#"
+import base64
 import hashlib
 import importlib
 import importlib.metadata
 import json
+import os
 import pathlib
 import sys
 
@@ -37,6 +39,9 @@ result = {
     "importError": None,
     "moduleLocation": None,
 }
+smoke = len(sys.argv) > 1 and sys.argv[1] == "native"
+if smoke:
+    os.environ.update(json.loads(sys.argv[2]))
 try:
     dist = importlib.metadata.distribution("comfy-kitchen")
     result["distributionPresent"] = True
@@ -68,6 +73,42 @@ try:
         expected = pathlib.Path(dist.locate_file("comfy_kitchen/__init__.py"))
         if expected.is_file() and pathlib.Path(module.__file__).resolve() != expected.resolve():
             raise ImportError("import resolved outside the installed comfy-kitchen distribution")
+        if smoke:
+            for entry in dist.files or []:
+                if not entry.parts or entry.parts[0] != "comfy_kitchen" or entry.hash is None:
+                    continue
+                installed = pathlib.Path(dist.locate_file(entry))
+                if not installed.resolve().is_relative_to(expected.parent.resolve()):
+                    raise ImportError(f"installed Kitchen file points outside the distribution: {entry}")
+                digest = hashlib.new(entry.hash.mode)
+                with installed.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                value = base64.urlsafe_b64encode(digest.digest()).decode("ascii").rstrip("=")
+                if value != entry.hash.value:
+                    raise ImportError(f"installed Kitchen file differs from its wheel RECORD: {entry}")
+        cuda_binary = any(
+            len(path.parts) == 4 and path.parts[:3] == ("comfy_kitchen", "backends", "cuda")
+            and path.name.startswith("_C.") and path.suffix in (".so", ".pyd")
+            for path in (dist.files or [])
+        )
+        if smoke and cuda_binary:
+            import torch
+            if torch.version.cuda is not None and torch.cuda.is_available():
+                cuda = importlib.import_module("comfy_kitchen.backends.cuda")
+                if getattr(cuda, "_C", None) is None:
+                    raise ImportError("installed CUDA extension could not load: " + str(getattr(cuda, "_EXT_ERROR", None)))
+                if hasattr(cuda, "quantize_int8_rowwise"):
+                    for index in range(torch.cuda.device_count()):
+                        with torch.cuda.device(index):
+                            x = torch.linspace(-1, 1, 256, device=f"cuda:{index}").reshape(2, 128)
+                            values, scales = cuda.quantize_int8_rowwise(x)
+                            torch.cuda.synchronize(index)
+                            # A PyTorch launch after the native call exercises
+                            # runtime/stream interoperability as well as output.
+                            restored = values.float() * scales
+                            if not torch.allclose(restored, x, rtol=0, atol=0.02):
+                                raise RuntimeError(f"CUDA int8 smoke test failed on device {index}")
     result["importOk"] = True
 except Exception as exc:
     result["importError"] = repr(exc)
@@ -155,7 +196,17 @@ pub fn plan_kitchen_wheel_install(
 }
 
 pub async fn probe_kitchen_runtime(installation: &Installation) -> AppResult<KitchenRuntimeProbe> {
-    let args = vec!["-c".to_string(), KITCHEN_PROBE_SCRIPT.to_string()];
+    probe_kitchen_runtime_inner(installation, false).await
+}
+
+async fn probe_kitchen_runtime_inner(
+    installation: &Installation,
+    smoke: bool,
+) -> AppResult<KitchenRuntimeProbe> {
+    let mut args = vec!["-c".to_string(), KITCHEN_PROBE_SCRIPT.to_string()];
+    if smoke {
+        args.extend(["native".to_string(), build_visibility(installation)?]);
+    }
     let output = output_command(
         &installation.python_exe,
         &args,
@@ -289,7 +340,7 @@ pub async fn materialize_kitchen_project(
         let previous = repo.materialization_state.as_ref();
         let installed = if !settings.clean_rebuild {
             if let Some(state) = previous.filter(|state| state.build_identity_sha256.is_some()) {
-                let probe = probe_kitchen_runtime(installation).await?;
+                let probe = probe_kitchen_runtime_inner(installation, true).await?;
                 installed_wheel_matches(state, &probe).then_some((state, probe))
             } else {
                 None
@@ -369,14 +420,19 @@ pub async fn materialize_kitchen_project(
         let artifact_sha256 = file_sha256(installation, repo_path, &wheel_arg).await?;
 
         progress(format!("Installing Comfy Kitchen wheel {wheel_name}"));
+        let install_started = Instant::now();
         let install = plan_kitchen_wheel_install(installation, repo_path, &wheel_arg);
         let output = output_command(&install.python_exe, &install.install_args, Some(repo_path)).await?;
         if !output.status.success() {
             return Err(command_failure("installing the built Comfy Kitchen wheel", &output));
         }
 
-        progress("Verifying the installed Comfy Kitchen distribution".to_string());
-        let probe = probe_kitchen_runtime(installation).await?;
+        progress(format!(
+            "Wheel installation took {:.1}s. Verifying installed Comfy Kitchen",
+            install_started.elapsed().as_secs_f64()
+        ));
+        let verify_started = Instant::now();
+        let probe = probe_kitchen_runtime_inner(installation, true).await?;
         if !probe.distribution_present {
             return Err(AppError::Dependency(
                 "Comfy Kitchen wheel installation completed, but the managed Python environment has no comfy-kitchen distribution"
@@ -389,13 +445,15 @@ pub async fn materialize_kitchen_project(
                 probe.import_error.as_deref().unwrap_or("unknown import error")
             )));
         }
-        if let Some(installed_archive_sha) = probe.direct_url_sha256.as_deref() {
-            if !installed_archive_sha.eq_ignore_ascii_case(&artifact_sha256) {
-                return Err(AppError::Dependency(format!(
-                    "installed Comfy Kitchen wheel provenance does not match the wheel that Patcher built: built {artifact_sha256}, installed metadata {installed_archive_sha}"
-                )));
-            }
+        if !probe.direct_url_sha256.as_deref().is_some_and(|sha| sha.eq_ignore_ascii_case(&artifact_sha256)) {
+            return Err(AppError::Dependency(format!(
+                "installed Comfy Kitchen provenance does not match wheel SHA-256 {artifact_sha256}"
+            )));
         }
+        progress(format!(
+            "Runtime verification took {:.1}s",
+            verify_started.elapsed().as_secs_f64()
+        ));
 
         Ok((RepoMaterializationState {
             build_identity_sha256,

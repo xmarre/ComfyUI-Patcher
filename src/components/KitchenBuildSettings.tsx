@@ -28,7 +28,7 @@ export function KitchenBuildSettingsPanel({ installationId }: { installationId: 
     setSettings((current) => current && { ...current, [key]: value });
   }
 
-  function inspect(action: "status" | "clear-wheels" | "clear-compiler") {
+  function inspect(action: "status" | "clear-wheels" | "clear-compiler" | "install-compiler") {
     return act(async () => setStatus(await api.manageKitchenBuildCache(installationId, action)));
   }
 
@@ -104,6 +104,7 @@ export function KitchenBuildSettingsPanel({ installationId }: { installationId: 
           <div className="row gap">
             <button type="submit" disabled={busy}>Save build settings</button>
             <button type="button" className="secondary" disabled={busy} onClick={() => void inspect("status")}>Refresh cache status</button>
+            <button type="button" className="secondary" disabled={busy} onClick={() => void inspect("install-compiler")}>Install verified ccache</button>
             <button type="button" className="secondary" disabled={busy} onClick={() => void inspect("clear-compiler")}>Clear compiler cache</button>
             <button type="button" className="secondary" disabled={busy} onClick={() => void inspect("clear-wheels")}>Clear completed wheels</button>
           </div>
@@ -112,7 +113,7 @@ export function KitchenBuildSettingsPanel({ installationId }: { installationId: 
       {status ? (
         <div className="muted small">
           <div className="mono">{status.location}</div>
-          <div>Compiler cache {mib(status.compilerBytes)} · Completed wheels {mib(status.wheelBytes)}</div>
+          <div>ccache {status.compilerVersion ?? "unavailable"} · Compiler cache {mib(status.compilerBytes)} · Completed wheels {mib(status.wheelBytes)}</div>
           {status.lastBuild?.map((line, index) => <div key={index}>{line}</div>)}
         </div>
       ) : null}
