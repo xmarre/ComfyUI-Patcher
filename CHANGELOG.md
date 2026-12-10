@@ -3,6 +3,24 @@
 All notable changes to ComfyUI Patcher are documented here. Earlier release notes
 remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patcher/releases) page.
 
+## [0.1.30] - 2026-12-10
+
+### Added
+
+- Choose CUDA targets for the GPUs visible to each managed installation, use upstream targets, or provide a custom target list.
+- Configure compiler and wheel cache sizes, set native build parallelism, or request a clean build from Kitchen build settings.
+
+### Fixed
+
+- Isolate managed Comfy Kitchen source builds from the checkout and pin recursive submodules and build dependencies. Revalidate cached artifacts before installation and preserve checkpoint recovery.
+- Reuse compatible CMake state and completed wheels with Kitchen source revisions that implement the versioned local build-input contract. Existing revisions can use target selection and compatible ccache.
+
+### Validation and limitations
+
+- [Patcher #83](https://github.com/xmarre/ComfyUI-Patcher/pull/83) passed Windows and Linux CI. The CUDA 13 fixture verified compiler caching, incremental object reuse, and restoration from the completed-wheel cache.
+- Persistent native and wheel reuse require a supported CUDA toolchain, Ninja, and the build-input contract introduced in [Comfy Kitchen #406](https://github.com/Comfy-Org/comfy-kitchen/pull/406).
+- Native Blackwell validation under WSL remains pending for optimized kernel output and overlay recovery.
+
 ## [0.1.29] - 2026-11-29
 
 ### Fixed
