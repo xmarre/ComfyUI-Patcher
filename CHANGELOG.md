@@ -3,6 +3,12 @@
 All notable changes to ComfyUI Patcher are documented here. Earlier release notes
 remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patcher/releases) page.
 
+## [Unreleased]
+
+### Fixed
+
+- Synchronize Impact Pack's bare upstream SAM2 Git dependency against the selected ComfyUI PyTorch environment rather than creating a second isolated PyTorch build environment. Reuse an installed SAM2 distribution only when its Git origin and commit match upstream HEAD. Preserve the installed PyTorch, torchvision and torchaudio versions during dependency resolution; resolve SAM2's transitive dependencies with the other requirements. Other source dependencies retain their ordinary build isolation.
+
 ## [0.1.30] - 2026-12-10
 
 ### Added
