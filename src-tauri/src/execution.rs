@@ -1,6 +1,7 @@
 use regex::RegexBuilder;
 use std::path::Path;
 use std::process::{Output, Stdio};
+use tokio::io::{AsyncBufReadExt, BufReader};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use tokio::process::{Child, Command};
@@ -114,6 +115,60 @@ pub async fn output_command(
     let mut command = build_command(program, args, cwd)?;
     configure_hidden_output_command(&mut command);
     command.output().await
+}
+
+pub async fn stream_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    mut on_line: impl FnMut(&str),
+) -> std::io::Result<Output> {
+    let mut command = build_command(program, args, Some(cwd))?;
+    configure_hidden_output_command(&mut command);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut stdout_tail = Vec::new();
+    let mut stderr_tail = Vec::new();
+    let mut stdout_line = Vec::new();
+    let mut stderr_line = Vec::new();
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+
+    while stdout_open || stderr_open {
+        tokio::select! {
+            n = stdout.read_until(b'\n', &mut stdout_line), if stdout_open => {
+                stdout_open = n? != 0;
+                handle_output_line(&mut stdout_line, &mut stdout_tail, &mut on_line);
+            }
+            n = stderr.read_until(b'\n', &mut stderr_line), if stderr_open => {
+                stderr_open = n? != 0;
+                handle_output_line(&mut stderr_line, &mut stderr_tail, &mut on_line);
+            }
+        }
+    }
+
+    Ok(Output {
+        status: child.wait().await?,
+        stdout: stdout_tail,
+        stderr: stderr_tail,
+    })
+}
+
+fn handle_output_line(line: &mut Vec<u8>, tail: &mut Vec<u8>, on_line: &mut impl FnMut(&str)) {
+    const TAIL_LIMIT: usize = 64 * 1024;
+    if line.is_empty() {
+        return;
+    }
+    for update in String::from_utf8_lossy(line).split('\r') {
+        on_line(update.trim());
+    }
+    let retained = &line[line.len().saturating_sub(TAIL_LIMIT)..];
+    let discard = (tail.len() + retained.len()).saturating_sub(TAIL_LIMIT);
+    tail.drain(..discard);
+    tail.extend_from_slice(retained);
+    line.clear();
 }
 
 pub fn spawn_command(program: &str, args: &[String], cwd: Option<&Path>) -> std::io::Result<Child> {

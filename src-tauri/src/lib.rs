@@ -3423,7 +3423,11 @@ async fn materialize_kitchen_override(
         "info",
         "building Comfy Kitchen from the managed source checkout before installation",
     );
-    match kitchen::materialize_kitchen_project(installation, repo).await {
+    let result = kitchen::materialize_kitchen_project(installation, repo, |message| {
+        log_operation(state, app, operation_id, "materialization", "info", message);
+    })
+    .await;
+    match result {
         Ok(materialization) => {
             state
                 .db

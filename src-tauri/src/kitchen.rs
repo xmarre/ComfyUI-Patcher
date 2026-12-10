@@ -1,5 +1,5 @@
 use crate::errors::{AppError, AppResult};
-use crate::execution::output_command;
+use crate::execution::{output_command, stream_command};
 use crate::git::rev_parse;
 use crate::models::{
     Installation, KitchenRuntimeProbe, ManagedRepo, MaterializationStatus, RepoKind,
@@ -7,6 +7,7 @@ use crate::models::{
 };
 use crate::util::now_rfc3339;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_KITCHEN_REPO_URL: &str = "https://github.com/Comfy-Org/comfy-kitchen";
 
@@ -153,6 +154,7 @@ pub fn plan_kitchen_wheel_build(
         build_args: vec![
             "-c".to_string(),
             KITCHEN_WHEEL_CUDA_BOOTSTRAP.to_string(),
+            "--verbose".to_string(),
             "wheel".to_string(),
             "--no-deps".to_string(),
             "--wheel-dir".to_string(),
@@ -279,6 +281,7 @@ async fn file_sha256(
 pub async fn materialize_kitchen_project(
     installation: &Installation,
     repo: &ManagedRepo,
+    mut progress: impl FnMut(String),
 ) -> AppResult<RepoMaterializationState> {
     if !matches!(repo.kind, RepoKind::Kitchen) {
         return Err(AppError::InvalidInput(
@@ -303,7 +306,36 @@ pub async fn materialize_kitchen_project(
     let wheel_dir_arg = format!(".patcher-build/{build_id}");
     let result = async {
         let build = plan_kitchen_wheel_build(installation, repo_path, &wheel_dir_arg);
-        let output = output_command(&build.python_exe, &build.build_args, Some(repo_path)).await?;
+        let started = Instant::now();
+        let mut last_native_update = None;
+        let output = stream_command(&build.python_exe, &build.build_args, repo_path, |line| {
+            let native_update = line.starts_with('[')
+                && (line.contains("Building ") || line.contains("Linking "));
+            let phase_update = [
+                "Patcher Kitchen ",
+                "Installing build dependencies",
+                "Getting requirements to build wheel",
+                "Configuring CMake for",
+                "Building comfy_kitchen",
+                "Successfully built comfy_kitchen",
+                "Creating wheel",
+                "Created wheel for",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix));
+            let elapsed = started.elapsed();
+            if phase_update
+                || (native_update
+                    && last_native_update
+                        .is_none_or(|last| elapsed - last >= Duration::from_secs(2)))
+            {
+                progress(format!("[{}s] {line}", elapsed.as_secs()));
+                if native_update {
+                    last_native_update = Some(elapsed);
+                }
+            }
+        })
+        .await?;
         if !output.status.success() {
             return Err(command_failure(
                 "building Comfy Kitchen source wheel before installation",
@@ -319,12 +351,14 @@ pub async fn materialize_kitchen_project(
         let wheel_arg = format!("{wheel_dir_arg}/{wheel_name}");
         let artifact_sha256 = file_sha256(installation, repo_path, &wheel_arg).await?;
 
+        progress(format!("Installing Comfy Kitchen wheel {wheel_name}"));
         let install = plan_kitchen_wheel_install(installation, repo_path, &wheel_arg);
         let output = output_command(&install.python_exe, &install.install_args, Some(repo_path)).await?;
         if !output.status.success() {
             return Err(command_failure("installing the built Comfy Kitchen wheel", &output));
         }
 
+        progress("Verifying the installed Comfy Kitchen distribution".to_string());
         let probe = probe_kitchen_runtime(installation).await?;
         if !probe.distribution_present {
             return Err(AppError::Dependency(
