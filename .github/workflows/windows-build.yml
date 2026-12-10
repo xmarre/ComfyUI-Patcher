@@ -31,11 +31,20 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Test Kitchen requirement protection
-        run: python -m unittest discover -s tests -p test_managed_kitchen_pip.py -v
+      - name: Test Kitchen build orchestration and dependency protection
+        run: python -m unittest discover -s tests -p 'test_managed_kitchen*.py' -v
 
       - name: Test Rust backend
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Build Rust backend
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+      - name: Build Windows desktop application
+        run: npm run tauri -- build --debug --no-bundle
+
+      - name: Upload Windows PR preview
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: comfyui-patcher-windows-preview
+          path: src-tauri/target/debug/comfyui-patcher.exe
+          if-no-files-found: error
+          retention-days: 7

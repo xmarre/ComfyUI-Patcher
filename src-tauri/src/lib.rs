@@ -3396,6 +3396,17 @@ async fn materialize_kitchen_override(
     installation: &Installation,
     repo: &ManagedRepo,
 ) -> AppResult<RepoMaterializationState> {
+    materialize_kitchen_override_with_recovery(state, app, operation_id, installation, repo, false).await
+}
+
+async fn materialize_kitchen_override_with_recovery(
+    state: &AppState,
+    app: &AppHandle,
+    operation_id: &str,
+    installation: &Installation,
+    repo: &ManagedRepo,
+    restore_checkpoint: bool,
+) -> AppResult<RepoMaterializationState> {
     if repo.kind != RepoKind::Kitchen {
         return Err(AppError::InvalidInput(
             "Kitchen materialization requires a Kitchen repository".to_string(),
@@ -3423,13 +3434,14 @@ async fn materialize_kitchen_override(
         "info",
         "building Comfy Kitchen from the managed source checkout before installation",
     );
-    match kitchen::materialize_kitchen_project(installation, repo).await {
-        Ok(materialization) => {
-            state
-                .db
-                .set_repo_materialization_state(&repo.id, Some(&materialization))?;
-            let runtime = kitchen::probe_kitchen_runtime(installation).await?;
-            state.db.set_kitchen_runtime(&installation.id, &runtime)?;
+    let settings = state.db.get_kitchen_build_settings(&installation.id)?;
+    let result = kitchen::materialize_kitchen_project(installation, repo, &settings, restore_checkpoint, |message| {
+        log_operation(state, app, operation_id, "materialization", "info", message);
+    })
+    .await;
+    match result {
+        Ok((materialization, runtime)) => {
+            state.db.commit_kitchen_materialization(&repo.id, &installation.id, &materialization, &runtime)?;
             log_operation(
                 state,
                 app,
@@ -3693,7 +3705,7 @@ async fn restore_checkpoint_with_kitchen_runtime(
                 "previous Comfy Kitchen runtime still matches the restored checkpoint; skipping an unnecessary rebuild",
             );
         } else {
-            materialize_kitchen_override(state, app, operation_id, installation, &restored_repo)
+            materialize_kitchen_override_with_recovery(state, app, operation_id, installation, &restored_repo, true)
                 .await?;
         }
     } else {
@@ -5121,6 +5133,44 @@ async fn run_install_or_patch_frontend(
         return Err(err);
     }
     Ok(())
+}
+
+#[tauri::command]
+fn get_kitchen_build_settings(
+    state: State<'_, AppState>,
+    installation_id: String,
+) -> Result<KitchenBuildSettings, String> {
+    state.db.get_kitchen_build_settings(&installation_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn save_kitchen_build_settings(
+    state: State<'_, AppState>,
+    installation_id: String,
+    settings: KitchenBuildSettings,
+) -> Result<(), String> {
+    settings.validate()?;
+    let lock = state.installation_lock(&installation_id).await;
+    let _guard = lock.try_lock().map_err(|_| "a repository operation is running for this installation".to_string())?;
+    state.db.get_installation(&installation_id).map_err(|error| error.to_string())?
+        .ok_or_else(|| "installation not found".to_string())?;
+    state.db.set_kitchen_build_settings(&installation_id, &settings).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn manage_kitchen_build_cache(
+    state: State<'_, AppState>,
+    installation_id: String,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    if !matches!(action.as_str(), "status" | "clear-wheels" | "clear-compiler" | "install-compiler") {
+        return Err("unknown Kitchen cache action".to_string());
+    }
+    let lock = state.installation_lock(&installation_id).await;
+    let _guard = lock.try_lock().map_err(|_| "a repository operation is running for this installation".to_string())?;
+    let installation = state.db.get_installation(&installation_id).map_err(|error| error.to_string())?
+        .ok_or_else(|| "installation not found".to_string())?;
+    kitchen::manage_build_cache(&installation, &action).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -7337,6 +7387,9 @@ async fn kitchen_update_all_is_unchanged(
     if repo.kind != RepoKind::Kitchen || repo.materialization_state.is_none() {
         return Ok(false);
     }
+    if state.db.get_kitchen_build_settings(&installation.id)?.clean_rebuild {
+        return Ok(false);
+    }
     let path = Path::new(&repo.local_path);
     if !path.exists() || !has_git_marker(path) || !is_git_repo(path).await {
         return Ok(false);
@@ -8436,7 +8489,7 @@ async fn recover_kitchen_source_after_lifecycle_failure(
         "warn",
         "Kitchen lifecycle mutation failed after changing runtime ownership; rebuilding the previous managed source revision",
     );
-    materialize_kitchen_override(state, app, operation_id, installation, &recovered_repo)
+    materialize_kitchen_override_with_recovery(state, app, operation_id, installation, &recovered_repo, true)
         .await
         .map(|_| ())
 }
@@ -9836,6 +9889,9 @@ pub fn run() {
             patch_core,
             install_or_patch_frontend,
             install_or_patch_kitchen,
+            get_kitchen_build_settings,
+            save_kitchen_build_settings,
+            manage_kitchen_build_cache,
             restore_comfy_managed_kitchen,
             install_or_patch_custom_node,
             set_repo_base_target,

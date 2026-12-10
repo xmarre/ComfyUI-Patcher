@@ -5,6 +5,8 @@ import type {
   ApplyRepoOverlaySelectionInput,
   AdoptTrackedCustomNodesInput,
   InstallationDetail,
+  KitchenBuildCacheStatus,
+  KitchenBuildSettings,
   ListManagerCustomNodesInput,
   ManagerRegistryCustomNode,
   MoveRepoOverlayInput,
@@ -65,6 +67,12 @@ export const api = {
     invoke<OperationStart>("patch_core", { input }),
   installOrPatchFrontend: (input: PatchFrontendInput) =>
     invoke<OperationStart>("install_or_patch_frontend", { input }),
+  getKitchenBuildSettings: (installationId: string) =>
+    invoke<KitchenBuildSettings>("get_kitchen_build_settings", { installationId }),
+  saveKitchenBuildSettings: (installationId: string, settings: KitchenBuildSettings) =>
+    invoke<void>("save_kitchen_build_settings", { installationId, settings }),
+  manageKitchenBuildCache: (installationId: string, action: "status" | "clear-wheels" | "clear-compiler" | "install-compiler") =>
+    invoke<KitchenBuildCacheStatus>("manage_kitchen_build_cache", { installationId, action }),
   installOrPatchKitchen: (input: PatchKitchenInput) =>
     invoke<OperationStart>("install_or_patch_kitchen", { input }),
   restoreComfyManagedKitchen: (input: RestoreComfyManagedKitchenInput) =>

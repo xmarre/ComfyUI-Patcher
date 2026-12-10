@@ -1,6 +1,6 @@
 use crate::errors::{AppError, AppResult};
 use crate::models::{
-    FrontendSettings, Installation, InstallationDetail, KitchenRuntimeProbe, LaunchProfile,
+    FrontendSettings, Installation, InstallationDetail, KitchenBuildSettings, KitchenRuntimeProbe, LaunchProfile,
     ManagedRepo, OperationKind, OperationRecord, OperationStatus, RepoCheckpoint,
     RepoDependencyState, RepoKind, RepoLiveStatus, RepoMaterializationState, TargetKind,
     TrackedBaseTarget, TrackedRepoState,
@@ -114,6 +114,10 @@ impl Database {
                 local_path TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (installation_id, local_path)
+            );
+            CREATE TABLE IF NOT EXISTS installation_kitchen_build_settings (
+                installation_id TEXT PRIMARY KEY,
+                settings_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS installation_kitchen_runtime (
                 installation_id TEXT PRIMARY KEY,
@@ -351,6 +355,7 @@ impl Database {
             params![installation_id],
         )?;
         tx.execute("DELETE FROM managed_repos WHERE installation_id = ?1", params![installation_id])?;
+        tx.execute("DELETE FROM installation_kitchen_build_settings WHERE installation_id = ?1", params![installation_id])?;
         tx.execute("DELETE FROM installations WHERE id = ?1", params![installation_id])?;
         tx.commit()?;
 
@@ -579,6 +584,60 @@ impl Database {
              WHERE id = ?1",
             params![repo_id, materialization_state_json, now_rfc3339()],
         )?;
+        Ok(())
+    }
+
+    pub fn get_kitchen_build_settings(&self, installation_id: &str) -> AppResult<KitchenBuildSettings> {
+        let conn = self.connect()?;
+        let settings: Option<String> = conn
+            .query_row(
+                "SELECT settings_json FROM installation_kitchen_build_settings WHERE installation_id = ?1",
+                params![installation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(settings.map(|json| serde_json::from_str(&json)).transpose()?.unwrap_or_default())
+    }
+
+    pub fn set_kitchen_build_settings(
+        &self,
+        installation_id: &str,
+        settings: &KitchenBuildSettings,
+    ) -> AppResult<()> {
+        self.connect()?.execute(
+            "INSERT INTO installation_kitchen_build_settings (installation_id, settings_json)
+             VALUES (?1, ?2)
+             ON CONFLICT(installation_id) DO UPDATE SET settings_json = excluded.settings_json",
+            params![installation_id, serde_json::to_string(settings)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn commit_kitchen_materialization(
+        &self,
+        repo_id: &str,
+        installation_id: &str,
+        materialization: &RepoMaterializationState,
+        runtime: &KitchenRuntimeProbe,
+    ) -> AppResult<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let timestamp = now_rfc3339();
+        if tx.execute(
+            "UPDATE managed_repos SET materialization_state_json = ?3, updated_at = ?4
+             WHERE id = ?1 AND installation_id = ?2",
+            params![repo_id, installation_id, serde_json::to_string(materialization)?, timestamp],
+        )? != 1 {
+            return Err(AppError::NotFound("managed Kitchen repository not found".to_string()));
+        }
+        tx.execute(
+            "INSERT INTO installation_kitchen_runtime (installation_id, runtime_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(installation_id) DO UPDATE SET
+                 runtime_json = excluded.runtime_json, updated_at = excluded.updated_at",
+            params![installation_id, serde_json::to_string(runtime)?, timestamp],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1411,6 +1470,7 @@ mod tests {
             )
             .unwrap();
         let materialization = RepoMaterializationState {
+            build_identity_sha256: None,
             materialized_head_sha: Some("abc123".to_string()),
             installed_version: Some("0.2.33".to_string()),
             installed_origin: Some("file:///tmp/kitchen.whl".to_string()),

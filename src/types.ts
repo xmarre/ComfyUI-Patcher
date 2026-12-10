@@ -564,3 +564,23 @@ export type AppUpdateEvent =
   | {
       kind: "finished";
     };
+
+export interface KitchenBuildSettings {
+  architectureMode: "auto" | "upstream" | "custom";
+  customArchitectures: string;
+  compilerCache: boolean;
+  compilerCacheGiB: number;
+  wheelCache: boolean;
+  wheelCacheGiB: number;
+  incremental: boolean;
+  maxJobs: number | null;
+  cleanRebuild: boolean;
+}
+
+export interface KitchenBuildCacheStatus {
+  location: string;
+  compilerBytes: number;
+  compilerVersion: string | null;
+  wheelBytes: number;
+  lastBuild: string[] | null;
+}

@@ -234,6 +234,8 @@ pub struct KitchenRuntimeProbe {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoMaterializationState {
+    #[serde(default)]
+    pub build_identity_sha256: Option<String>,
     pub materialized_head_sha: Option<String>,
     pub installed_version: Option<String>,
     pub installed_origin: Option<String>,
@@ -242,6 +244,60 @@ pub struct RepoMaterializationState {
     pub status: MaterializationStatus,
     pub last_materialized_at: Option<String>,
     pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KitchenBuildSettings {
+    pub architecture_mode: String,
+    pub custom_architectures: String,
+    pub compiler_cache: bool,
+    pub compiler_cache_gib: u16,
+    pub wheel_cache: bool,
+    pub wheel_cache_gib: u16,
+    pub incremental: bool,
+    pub max_jobs: Option<u16>,
+    pub clean_rebuild: bool,
+}
+
+impl Default for KitchenBuildSettings {
+    fn default() -> Self {
+        Self {
+            architecture_mode: "auto".to_string(),
+            custom_architectures: String::new(),
+            compiler_cache: true,
+            compiler_cache_gib: 32,
+            wheel_cache: true,
+            wheel_cache_gib: 8,
+            incremental: true,
+            max_jobs: None,
+            clean_rebuild: false,
+        }
+    }
+}
+
+impl KitchenBuildSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        match self.architecture_mode.as_str() {
+            "auto" | "upstream" => {}
+            "custom" => {
+                let target = regex::Regex::new(r"^[0-9]{2,3}[af]?(-real|-virtual)?$").unwrap();
+                if self.custom_architectures.len() > 256
+                    || !self.custom_architectures.split([';', ',']).all(|part| target.is_match(part.trim()))
+                {
+                    return Err("Enter a semicolon-separated list of CUDA targets such as 89;120f.".to_string());
+                }
+            }
+            _ => return Err("Unknown Kitchen CUDA architecture mode.".to_string()),
+        }
+        if !(1..=512).contains(&self.compiler_cache_gib) || !(1..=512).contains(&self.wheel_cache_gib) {
+            return Err("Kitchen cache capacities must be between 1 and 512 GiB.".to_string());
+        }
+        if self.max_jobs.is_some_and(|jobs| !(1..=256).contains(&jobs)) {
+            return Err("Maximum native build jobs must be between 1 and 256.".to_string());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
