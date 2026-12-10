@@ -1,7 +1,7 @@
 name: Diagnose frontend overlay stack typecheck
 on:
   push:
-    branches: [diagnostic/frontend-stack-typecheck-20261207-pr14897]
+    branches: [diagnostic/frontend-stack-20261210-persistence]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: '57b4eb0953df60e14d51381ce70a8928bbb95a7c'
+          ref: '612e516ee53a1f4830b39a29b889ea9b766b919a'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -22,10 +22,10 @@ jobs:
           set -euxo pipefail
           git config user.name "Overlay CI"
           git config user.email "overlay-ci@example.invalid"
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-overlay-20261207:refs/heads/diagnostic-pr-14897
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/codex/async-dnd-drop-bridge:refs/heads/diagnostic-pr-10841
-          test "$(git rev-parse diagnostic-pr-14897)" = "56f202eb94073b297d79e7a44a42382846568224"
-          test "$(git rev-parse diagnostic-pr-10841)" = "c54d1e5b8a3af845032fc467de764bbb139a61f7"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-reconcile-20261210:refs/heads/diagnostic-pr-14897
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261210:refs/heads/diagnostic-pr-10841
+          test "$(git rev-parse diagnostic-pr-14897)" = "7065a8d4db84af576354f0b7a81e019ea906319b"
+          test "$(git rev-parse diagnostic-pr-10841)" = "c5ee21296b9cd72bde2cc463f4b09460e63d930d"
           git merge --no-ff --no-edit diagnostic-pr-14897
           git merge --no-ff --no-edit diagnostic-pr-10841
           git submodule update --init --recursive
@@ -54,6 +54,18 @@ jobs:
           pnpm exec vitest run
           src/platform/workflow/persistence/stores/workflowDraftStoreV2.test.ts
           src/platform/workflow/persistence/stores/workflowDraftStoreV2.rollbackSafety.test.ts
+          src/platform/workflow/persistence/stores/workflowDraftStoreV2.persistenceControl.test.ts
+          src/platform/workflow/persistence/base/storageIO.test.ts
+          src/platform/workflow/persistence/composables/useWorkflowPersistenceV2.test.ts
+          src/platform/workflow/persistence/workflowRecovery.test.ts
+          src/platform/workflow/management/stores/workflowStore.persistence.test.ts
+          src/platform/workflow/core/services/workflowService.test.ts
+          src/platform/workspace/projects/projectSwitchStore.test.ts
+          src/components/dialog/UnloadWindowConfirmDialog.test.ts
+          src/renderer/core/clipboard/usePaste.test.ts
+          src/renderer/extensions/vueNodes/composables/useVueNodeDragAndDrop.test.ts
+          src/scripts/app.test.ts
+          src/workbench/extensions/agent/AgentPanelRoot.test.ts
       - name: Production build
         if: ${{ !cancelled() }}
         run: pnpm build:dist
