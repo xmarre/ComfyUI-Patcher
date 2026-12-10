@@ -308,6 +308,8 @@ Supported manifests:
 * `requirements.txt`
 * `pyproject.toml` with a standalone dependency list that can be executed directly
 
+For a flat requirements manifest containing the bare upstream SAM2 Git dependency, Patcher resolves the current upstream commit and checks the installed distribution's Git origin and revision. A matching installation is reused; otherwise SAM2 alone is built without pip build isolation against the selected ComfyUI interpreter's PyTorch runtime, bypassing pip's cached VCS wheels. The ordinary dependency resolver still processes SAM2's declared dependencies together with the other requirements, with the installed torch, torchvision and torchaudio versions constrained. The selected interpreter must already have a compatible PyTorch runtime. Locally editable SAM2 installations are not silently replaced. Other dependency declarations keep ordinary pip behavior.
+
 ### Frontend repos
 
 Supported manifests / conventions:
