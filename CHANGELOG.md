@@ -3,11 +3,16 @@
 All notable changes to ComfyUI Patcher are documented here. Earlier release notes
 remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patcher/releases) page.
 
-## [Unreleased]
+## [0.1.31] - 2026-12-10
 
 ### Fixed
 
 - Synchronize Impact Pack's bare upstream SAM2 Git dependency against the selected ComfyUI PyTorch environment rather than creating a second isolated PyTorch build environment. Reuse an installed SAM2 distribution only when its Git origin and commit match upstream HEAD. Preserve the installed PyTorch, torchvision and torchaudio versions during dependency resolution; resolve SAM2's transitive dependencies with the other requirements. Other source dependencies retain their ordinary build isolation.
+
+### Validation and limitations
+
+- [PR #85](https://github.com/xmarre/ComfyUI-Patcher/pull/85) passed Windows and Linux CI. Regression tests cover installation, revision reuse, runtime constraints and cleanup.
+- Actual SAM2 CUDA compilation in a live WSL ComfyUI installation remains unverified.
 
 ## [0.1.30] - 2026-12-10
 
