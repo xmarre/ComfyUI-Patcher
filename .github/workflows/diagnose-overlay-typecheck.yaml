@@ -1,7 +1,7 @@
 name: Diagnose frontend overlay stack typecheck
 on:
   push:
-    branches: [diagnostic/frontend-stack-20261210-persistence]
+    branches: [diagnostic/frontend-stack-20261210-queue-history]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: '612e516ee53a1f4830b39a29b889ea9b766b919a'
+          ref: '3a435a6f80bfdf590568c70e1944095b86767ec5'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -28,6 +28,12 @@ jobs:
           test "$(git rev-parse diagnostic-pr-10841)" = "c5ee21296b9cd72bde2cc463f4b09460e63d930d"
           git merge --no-ff --no-edit diagnostic-pr-14897
           git merge --no-ff --no-edit diagnostic-pr-10841
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24637-reconcile-20261210:refs/heads/diagnostic-pr-24637
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24731-reconcile-20261210:refs/heads/diagnostic-pr-24731
+          test "$(git rev-parse diagnostic-pr-24637)" = "8f0f5ab4a56ced639d82ac7e10930b68e04629df"
+          test "$(git rev-parse diagnostic-pr-24731)" = "a1c65a6acb656e75f415ab24643bda5eebfdb71d"
+          git merge --no-ff --no-edit diagnostic-pr-24637
+          git merge --no-ff --no-edit diagnostic-pr-24731
           git submodule update --init --recursive
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
@@ -48,24 +54,24 @@ jobs:
           git status --short
       - name: Application typecheck
         run: pnpm typecheck
-      - name: Targeted workflow persistence and integration regression suites
+      - name: Targeted queue, history, assets and API regression suites
         if: ${{ !cancelled() }}
         run: >-
           pnpm exec vitest run
-          src/platform/workflow/persistence/stores/workflowDraftStoreV2.test.ts
-          src/platform/workflow/persistence/stores/workflowDraftStoreV2.rollbackSafety.test.ts
-          src/platform/workflow/persistence/stores/workflowDraftStoreV2.persistenceControl.test.ts
-          src/platform/workflow/persistence/base/storageIO.test.ts
-          src/platform/workflow/persistence/composables/useWorkflowPersistenceV2.test.ts
-          src/platform/workflow/persistence/workflowRecovery.test.ts
-          src/platform/workflow/management/stores/workflowStore.persistence.test.ts
-          src/platform/workflow/core/services/workflowService.test.ts
-          src/platform/workspace/projects/projectSwitchStore.test.ts
-          src/components/dialog/UnloadWindowConfirmDialog.test.ts
-          src/renderer/core/clipboard/usePaste.test.ts
-          src/renderer/extensions/vueNodes/composables/useVueNodeDragAndDrop.test.ts
-          src/scripts/app.test.ts
-          src/workbench/extensions/agent/AgentPanelRoot.test.ts
+          packages/api-client/src/ComfyApi.jobsList.test.ts
+          packages/api-client/src/ComfyApi.jobOutputs.test.ts
+          packages/api-client/src/jobs/fetchJobs.test.ts
+          src/platform/queue/stores/queueStore.test.ts
+          src/platform/queue/runtime/useReconnectQueueRefresh.test.ts
+          src/stores/executionStore.test.ts
+          src/stores/jobPreviewStore.test.ts
+          src/platform/assets/adapters/outputAssetResolver.test.ts
+          src/platform/assets/composables/useCloudHistoryResolutions.test.ts
+          src/platform/assets/composables/useOutputStacks.history.test.ts
+          src/platform/assets/composables/useOutputStacks.test.ts
+          src/platform/assets/utils/assetExportPlan.test.ts
+          src/renderer/extensions/linearMode/useOutputHistory.test.ts
+          src/stores/assetsStore.history.test.ts
       - name: Production build
         if: ${{ !cancelled() }}
         run: pnpm build:dist
