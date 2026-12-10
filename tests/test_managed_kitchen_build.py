@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "src-tauri/src/managed_kitchen_build.py"
@@ -59,6 +60,19 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertNotIn("COMFY_CUDA_ARCHS", env)
                 with self.assertRaisesRegex(ValueError, "do not support"):
                     BUILD.configure_architectures(env, "custom", "90a-real", None, "nvcc", None, (13, 0))
+
+    def test_auto_parallelism_honors_memory_and_cgroup_limits(self):
+        gib = 1024 ** 3
+        with tempfile.TemporaryDirectory() as temporary:
+            cgroup = Path(temporary)
+            (cgroup / "cpu.max").write_text("400000 100000")
+            (cgroup / "memory.max").write_text(str(12 * gib))
+            (cgroup / "memory.current").write_text(str(4 * gib))
+            with patch.object(BUILD, "linux_resource_limits", return_value=[cgroup]):
+                with patch.object(BUILD, "available_memory", return_value=40 * gib):
+                    self.assertIn(BUILD.automatic_jobs(), (1, 2))
+                    with patch.object(BUILD.os, "sched_getaffinity", create=True, return_value=set(range(16))):
+                        self.assertEqual(BUILD.automatic_jobs(), 2)
 
 
 class WheelCacheTests(unittest.TestCase):
@@ -112,6 +126,40 @@ class WheelCacheTests(unittest.TestCase):
         (workspace / "in-progress").touch()
         self.assertNotEqual(workspace, BUILD.existing_workspace(self.root))
         self.assertTrue((workspace / "in-progress").exists())
+
+    def test_concurrent_publication_keeps_one_verified_artifact(self):
+        key = "c" * 64
+
+        def publish():
+            with BUILD.cache_lock(self.root):
+                BUILD.publish_wheel(self.cache, key, self.wheel, {})
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(lambda _: publish(), range(2)))
+        self.assertEqual(list(self.cache.iterdir()), [self.cache / key])
+        self.assertEqual(BUILD.cached_wheel(self.cache, key).read_bytes(), self.wheel.read_bytes())
+
+    @unittest.skipIf(os.name == "nt", "requires symlink creation")
+    def test_cache_cleanup_does_not_follow_symlink(self):
+        elsewhere = self.root / "external"
+        elsewhere.mkdir()
+        (elsewhere / "keep").touch()
+        (self.cache / ("e" * 64)).symlink_to(elsewhere, target_is_directory=True)
+        BUILD.remove_cache_directory(self.cache / ("e" * 64))
+        BUILD.trim_wheels(self.cache, 0, None)
+        self.assertTrue((elsewhere / "keep").is_file())
+
+    @unittest.skipIf(os.name == "nt", "requires symlink creation")
+    def test_external_sdk_symlink_target_participates_in_fingerprint(self):
+        headers = self.root / "host-header-location"
+        headers.mkdir()
+        path = headers / "header.h"
+        path.write_text("#define VERSION 1\n")
+        (self.cache / "includes").symlink_to(headers, target_is_directory=True)
+        (headers / "cycle").symlink_to(self.cache, target_is_directory=True)
+        first = BUILD.fingerprint(BUILD.fingerprint_paths([self.cache]))
+        path.write_text("#define VERSION 2\n")
+        self.assertNotEqual(first, BUILD.fingerprint(BUILD.fingerprint_paths([self.cache])))
 
 
 class SnapshotTests(unittest.TestCase):
@@ -280,6 +328,12 @@ class IsolatedWheelIntegration(unittest.TestCase):
                 second = next(dist.glob("*.whl"))
                 self.assertEqual(BUILD.file_digest(second), first_digest)
                 self.assertTrue(any("cache hit" in line for line in BUILD.REPORT))
+                second.unlink()
+                self.assertFalse(BUILD.recover_checkpoint_wheel(root, repo, revision, snapshot, dist, f"{identity}:" + "0" * 64))
+                self.assertTrue(BUILD.recover_checkpoint_wheel(
+                    root, repo, revision, snapshot, dist, f"{identity}:{first_digest}"
+                ))
+                self.assertEqual(BUILD.file_digest(next(dist.glob("*.whl"))), first_digest)
 
 
 if __name__ == "__main__":

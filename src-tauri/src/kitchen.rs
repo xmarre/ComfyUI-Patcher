@@ -2,8 +2,8 @@ use crate::errors::{AppError, AppResult};
 use crate::execution::{output_command, stream_command};
 use crate::git::rev_parse;
 use crate::models::{
-    Installation, KitchenBuildSettings, KitchenRuntimeProbe, ManagedRepo, MaterializationStatus, RepoKind,
-    RepoMaterializationState,
+    Installation, KitchenBuildSettings, KitchenRuntimeProbe, ManagedRepo, MaterializationStatus,
+    RepoKind, RepoMaterializationState,
 };
 use crate::util::now_rfc3339;
 use std::path::{Path, PathBuf};
@@ -147,13 +147,23 @@ pub fn default_kitchen_path(installation: &Installation) -> PathBuf {
 
 fn build_visibility(installation: &Installation) -> AppResult<String> {
     let visibility: Vec<_> = installation
-        .launch_profile.as_ref()
+        .launch_profile
+        .as_ref()
         .and_then(|profile| profile.env.as_ref())
         .into_iter()
         .flat_map(|env| env.iter())
-        .filter(|(key, _)| matches!(key.as_str(), "CUDA_VISIBLE_DEVICES" | "CUDA_DEVICE_ORDER" | "NVIDIA_VISIBLE_DEVICES"))
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "CUDA_VISIBLE_DEVICES" | "CUDA_DEVICE_ORDER" | "NVIDIA_VISIBLE_DEVICES"
+            )
+        })
         .collect();
-    Ok(serde_json::to_string(&visibility.into_iter().collect::<std::collections::BTreeMap<_, _>>())?)
+    Ok(serde_json::to_string(
+        &visibility
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    )?)
 }
 
 fn plan_kitchen_wheel_build(
@@ -162,6 +172,7 @@ fn plan_kitchen_wheel_build(
     head: &str,
     settings: &KitchenBuildSettings,
     installed_key: Option<&str>,
+    recovery: Option<(&str, &str)>,
 ) -> AppResult<Vec<String>> {
     Ok(vec![
         "-".to_string(),
@@ -172,6 +183,9 @@ fn plan_kitchen_wheel_build(
         serde_json::to_string(settings)?,
         build_visibility(installation)?,
         installed_key.unwrap_or_default().to_string(),
+        recovery
+            .map(|(key, digest)| format!("{key}:{digest}"))
+            .unwrap_or_default(),
     ])
 }
 
@@ -303,6 +317,7 @@ pub async fn materialize_kitchen_project(
     installation: &Installation,
     repo: &ManagedRepo,
     settings: &KitchenBuildSettings,
+    restore_checkpoint: bool,
     mut progress: impl FnMut(String),
 ) -> AppResult<(RepoMaterializationState, KitchenRuntimeProbe)> {
     if !matches!(repo.kind, RepoKind::Kitchen) {
@@ -324,8 +339,12 @@ pub async fn materialize_kitchen_project(
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let metadata = std::fs::symlink_metadata(&build_root)?;
-            if !metadata.is_dir() || build_root.canonicalize()?.parent() != Some(repo_path.canonicalize()?.as_path()) {
-                return Err(AppError::Conflict("unsafe Kitchen wheel staging directory".to_string()));
+            if !metadata.is_dir()
+                || build_root.canonicalize()?.parent() != Some(repo_path.canonicalize()?.as_path())
+            {
+                return Err(AppError::Conflict(
+                    "unsafe Kitchen wheel staging directory".to_string(),
+                ));
             }
         }
         Err(error) => return Err(error.into()),
@@ -338,6 +357,10 @@ pub async fn materialize_kitchen_project(
     let wheel_dir_arg = format!(".patcher-build/{build_id}");
     let result = async {
         let previous = repo.materialization_state.as_ref();
+        let recovery = previous
+            .filter(|state| restore_checkpoint && state.materialized_head_sha.as_deref() == Some(head_sha.as_str()))
+            .and_then(|state| Some((state.build_identity_sha256.as_deref()?, state.artifact_sha256.as_deref()?)))
+            .filter(|(key, digest)| valid_sha256(key) && valid_sha256(digest));
         let installed = if !settings.clean_rebuild {
             if let Some(state) = previous.filter(|state| state.build_identity_sha256.is_some()) {
                 let probe = probe_kitchen_runtime_inner(installation, true).await?;
@@ -354,6 +377,7 @@ pub async fn materialize_kitchen_project(
             &head_sha,
             settings,
             installed.as_ref().and_then(|(state, _)| state.build_identity_sha256.as_deref()),
+            recovery,
         )?;
         let started = Instant::now();
         let mut last_native_update = None;
@@ -487,7 +511,10 @@ fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub async fn manage_build_cache(installation: &Installation, action: &str) -> AppResult<serde_json::Value> {
+pub async fn manage_build_cache(
+    installation: &Installation,
+    action: &str,
+) -> AppResult<serde_json::Value> {
     let args = ["-", "cache", &installation.id, action].map(str::to_string);
     let output = stream_command(
         &installation.python_exe,
@@ -495,7 +522,8 @@ pub async fn manage_build_cache(installation: &Installation, action: &str) -> Ap
         Path::new(&installation.comfy_root),
         KITCHEN_BUILD_SCRIPT.as_bytes(),
         |_| {},
-    ).await?;
+    )
+    .await?;
     if !output.status.success() {
         return Err(command_failure("managing the Kitchen build cache", &output));
     }
@@ -779,10 +807,14 @@ mod tests {
             "abc",
             &KitchenBuildSettings::default(),
             None,
+            None,
         )
         .unwrap();
-        assert_eq!(&build[..5], &["-", "wheel", ".patcher-build/test", "abc", "i"]);
-        assert_eq!(&build[6..], &["{}", ""]);
+        assert_eq!(
+            &build[..5],
+            &["-", "wheel", ".patcher-build/test", "abc", "i"]
+        );
+        assert_eq!(&build[6..], &["{}", "", ""]);
         let install = plan_kitchen_wheel_install(
             &installation,
             Path::new("/opt/comfy-kitchen"),

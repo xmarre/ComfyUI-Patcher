@@ -572,29 +572,39 @@ def interpreter_identity():
 def fingerprint_paths(paths):
     """Track installed tools and headers including replacements at the same path."""
     entries = {}
-    for path in paths:
-        path = Path(path)
-        if not path.exists():
+    visited = set()
+    remaining = list(map(Path, paths))
+    while remaining:
+        child = remaining.pop()
+        try:
+            node = child.lstat()
+        except FileNotFoundError:
             continue
-        children = [path] if path.is_file() else path.rglob("*")
-        for child in children:
-            if child.is_file():
-                info = child.stat()
-                entries[str(child)] = [str(child.resolve()), info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-            elif child.is_symlink() and child.is_dir():
-                # Path.rglob() skips symlinked directories. Their targets can
-                # change independently, so refuse persistent reuse here.
-                if not any(child.resolve().is_relative_to(Path(p).resolve()) for p in paths):
-                    raise CacheUnavailable(f"untracked toolchain directory {child}")
+        is_link = stat.S_ISLNK(node.st_mode) or bool(
+            getattr(node, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+        if is_link:
+            resolved = child.resolve()
+            entries[str(child)] = ["link", str(resolved), node.st_ctime_ns]
+            remaining.append(resolved)
+        elif stat.S_ISREG(node.st_mode):
+            entries[str(child)] = [node.st_dev, node.st_ino, node.st_size, node.st_mtime_ns, node.st_ctime_ns]
+        elif stat.S_ISDIR(node.st_mode):
+            resolved = child.resolve()
+            if resolved not in visited:
+                if resolved == Path(resolved.anchor):
+                    raise CacheUnavailable(f"toolchain discovery reached the filesystem root at {child}")
+                visited.add(resolved)
+                remaining.extend(resolved.iterdir())
+        if len(entries) > 400_000:
+            raise CacheUnavailable("toolchain paths exceed the reusable build inventory limit")
     return entries
 
 
 def toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets):
-    # Limit persistent reuse to the native Linux CUDA toolchain identified here.
     # Unknown compiler wrappers/SDK searches and HIP can still build from a
-    # fresh snapshot, with their normal upstream behavior.
-    if (not sys.platform.startswith("linux") or nvcc is None or cuda_root is None
-            or env.get("CMAKE_GENERATOR") != "Ninja"
+    # fresh snapshot with their normal upstream behavior.
+    if (nvcc is None or cuda_root is None or env.get("CMAKE_GENERATOR") != "Ninja"
             or any(env.get(name) for name in (
                 "ROCM_HOME", "ROCM_PATH", "HIP_PATH", "COMFY_KITCHEN_BUILD_HIP",
                 "CC", "CXX", "CUDAHOSTCXX", "CMAKE_TOOLCHAIN_FILE", "CMAKE_PREFIX_PATH",
@@ -608,11 +618,10 @@ def toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets):
         return None
     if cuda_root.resolve() in (Path("/"), Path("/usr"), Path("/usr/local")):
         return None
-    host = [shutil.which(name, path=env.get("PATH")) for name in ("gcc", "g++", "cc", "c++", "ld", "as")]
-    if not all(host):
+    identified = host_toolchain(env)
+    if identified is None:
         return None
-    if any(not Path(tool).resolve().is_relative_to(Path("/usr")) for tool in host):
-        return None
+    host, host_paths = identified
     keep = {
         key: value for key, value in env.items()
         if INHERITED_FLAGS.match(key) and key not in {
@@ -625,10 +634,7 @@ def toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets):
         if Path(path).name in ("setup.py", "pyproject.toml", "MANIFEST.in", "setup.cfg", "CMakeLists.txt")
         or path.endswith(".cmake")
     }
-    multiarch = sysconfig.get_config_var("MULTIARCH") or f"{platform.machine()}-linux-gnu"
-    paths = [cuda_root, Path("/usr/include"), Path("/usr/local/include"), Path("/usr/lib/gcc"),
-             Path("/usr/lib") / multiarch, Path(sysconfig.get_path("include")),
-             Path(sysconfig.get_path("platinclude")), Path("/etc/ld.so.cache")]
+    paths = [cuda_root, *host_paths, Path(sysconfig.get_path("include")), Path(sysconfig.get_path("platinclude"))]
     try:
         files = fingerprint_paths(paths)
         return fingerprint([
@@ -638,6 +644,37 @@ def toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets):
     except (OSError, CacheUnavailable) as error:
         log(f"persistent native and wheel reuse unavailable: {error}")
         return None
+
+
+def host_toolchain(env):
+    path = env.get("PATH")
+    if sys.platform.startswith("linux"):
+        tools = [shutil.which(name, path=path) for name in ("gcc", "g++", "cc", "c++", "ld", "as")]
+        if not all(tools) or not all(Path(tool).resolve().is_relative_to(Path("/usr")) for tool in tools):
+            return None
+        multiarch = sysconfig.get_config_var("MULTIARCH") or f"{platform.machine()}-linux-gnu"
+        return tools, [Path("/usr/include"), Path("/usr/local/include"), Path("/usr/lib/gcc"),
+                       Path("/usr/lib") / multiarch, Path("/etc/ld.so.cache")]
+    if os.name == "nt":
+        # A Visual Studio Developer environment identifies the actual MSVC
+        # toolset and SDK. Visual Studio generator auto-discovery is handled by
+        # the ordinary fresh build path.
+        tools = [shutil.which(name, path=path) for name in ("cl.exe", "link.exe", "rc.exe", "mt.exe")]
+        msvc = env.get("VCTOOLSINSTALLDIR")
+        sdk = env.get("WINDOWSSDKDIR")
+        include = env.get("INCLUDE")
+        libraries = env.get("LIB")
+        if not all(tools) or not (msvc and sdk and include and libraries):
+            return None
+        roots = [Path(msvc).resolve(), Path(sdk).resolve()]
+        if not all(any(Path(tool).resolve().is_relative_to(root) for root in roots) for tool in tools):
+            return None
+        search = [Path(directory) for value in (include, libraries, env.get("LIBPATH", ""))
+                  for directory in value.split(os.pathsep) if directory]
+        if any(not directory.is_absolute() for directory in search):
+            return None
+        return tools, [*search, *(Path(tool).parent for tool in tools)]
+    return None
 
 
 def cmake_accepts_family(cmake, env):
@@ -652,7 +689,7 @@ def cmake_accepts_family(cmake, env):
 def configure_architectures(env, mode, custom, setup, nvcc, cuda_root, version):
     defaults, has_native_control = cuda_setup_policy(setup)
     log(f"CUDA toolkit: {cuda_root or 'unresolved'} ({'.'.join(map(str, version)) if version else 'unknown version'})")
-    devices = visible_gpus(env) if nvcc and mode != "upstream" else []
+    devices = visible_gpus(env) if nvcc else []
     log("visible CUDA GPUs: " + (", ".join(f"{name} ({cap[0]}.{cap[1]})" for name, cap in devices) or "none detected"))
     if mode == "upstream":
         env.pop("COMFY_CUDA_ARCHS", None)
@@ -898,6 +935,16 @@ def existing_workspace(root):
     return workspace
 
 
+def copy_wheel(source, dist):
+    destination = dist / source.name
+    pending = dist / f"wheel-{uuid.uuid4().hex}.tmp"
+    try:
+        shutil.copyfile(source, pending)
+        pending.replace(destination)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def capture_source(repo, revision, snapshot):
     if current_head(repo) != revision or checkout_manifest(repo, revision) != snapshot:
         raise ValueError("Kitchen source revision or submodules changed during the build")
@@ -972,6 +1019,7 @@ def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, setting
         log("native job limit controlled by this Kitchen revision")
 
     signature = toolchain_inputs(env, nvcc, cuda_root, dep_key, entries, targets) if dep_key else None
+    signature_env = env.copy()
     key = fingerprint([SCHEMA, signature, source_digest(snapshot)]) if signature else None
     force = settings.get("cleanRebuild", False)
     if force:
@@ -989,7 +1037,7 @@ def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, setting
             hit = cached_wheel(wheels, key) if not force else None
             if hit is not None:
                 capture_source(repo, revision, snapshot)
-                shutil.copyfile(hit, dist / hit.name)
+                copy_wheel(hit, dist)
                 (dist / "identity").write_text(key)
                 log(f"completed wheel cache hit: {hit.name}")
                 return
@@ -1014,9 +1062,12 @@ def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, setting
         log("using fresh native build state")
 
     compiler_cache = None
+    before_stats = {}
     if root is not None and env.get("CMAKE_GENERATOR") in ("Ninja", "Unix Makefiles", "Ninja Multi-Config"):
         if signature and not force and not any(env.get(name) for name in ("COMFY_CUDA_COMPILER_LAUNCHER", "COMFY_CXX_COMPILER_LAUNCHER")):
             compiler_cache = ccache_environment(root, env, settings, source, signature)
+            if compiler_cache:
+                before_stats = cache_counters(compiler_cache, env)
         elif settings.get("compilerCache", True):
             log("Patcher compiler cache unavailable for this toolchain or build mode")
 
@@ -1026,6 +1077,11 @@ def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, setting
         args.append("--no-build-isolation")
     pip_python(python, [*args, "."], cwd=source, env=env)
     if compiler_cache:
+        after_stats = cache_counters(compiler_cache, env)
+        if before_stats and after_stats:
+            keys = ("direct_cache_hit", "preprocessed_cache_hit", "cache_miss")
+            direct, preprocessed, misses = [max(0, after_stats.get(key, 0) - before_stats.get(key, 0)) for key in keys]
+            log(f"compiler calls this build: {direct} direct hits, {preprocessed} preprocessed hits, {misses} misses")
         try:
             for line in output([compiler_cache, "--show-stats"], env=env, timeout=10).decode().splitlines():
                 log(f"ccache    {line}")
@@ -1036,6 +1092,8 @@ def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, setting
         raise ValueError(f"expected exactly one Kitchen wheel, found {len(found)}")
     capture_source(repo, revision, snapshot)
     verify_staged_source(workspace, entries)
+    if signature and toolchain_inputs(signature_env, nvcc, cuda_root, dep_key, entries, targets) != signature:
+        raise ValueError("the Kitchen compiler, toolkit or SDK changed during the build")
     if NATIVE_DIRECTORY_VARIABLE in env:
         (workspace / "native-built").touch()
     validate_wheel(found[0])
@@ -1048,7 +1106,27 @@ def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, setting
             log(f"could not retain completed wheel: {error}")
 
 
-def build(repo, revision, dist, installation, settings, visibility, installed_key):
+def recover_checkpoint_wheel(root, repo, revision, snapshot, dist, recovery):
+    match = re.fullmatch(r"([0-9a-f]{64}):([0-9a-f]{64})", recovery)
+    wheels = root / "wheels"
+    if not match or not wheels.is_dir() or link_or_junction(wheels):
+        return False
+    key, expected = match.groups()
+    try:
+        wheel = cached_wheel(wheels, key)
+        if wheel is None or file_digest(wheel) != expected:
+            return False
+        capture_source(repo, revision, snapshot)
+        copy_wheel(wheel, dist)
+    except OSError as error:
+        log(f"checkpoint wheel unavailable: {error}")
+        return False
+    (dist / "identity").write_text(key)
+    log(f"recovered checkpoint wheel {wheel.name}")
+    return True
+
+
+def build(repo, revision, dist, installation, settings, visibility, installed_key, recovery=""):
     env = os.environ.copy()
     env.update({key: value for key, value in visibility.items() if key in VISIBILITY})
     env.setdefault("SOURCE_DATE_EPOCH", "315532800")
@@ -1060,6 +1138,8 @@ def build(repo, revision, dist, installation, settings, visibility, installed_ke
             try:
                 root = cache_root(installation, repo)
                 stack.enter_context(cache_lock(root))
+                if recovery and recover_checkpoint_wheel(root, repo, revision, snapshot, dist, recovery):
+                    return
                 workspace = existing_workspace(root)
             except (OSError, CacheUnavailable) as error:
                 log(f"persistent workspace unavailable; using a fresh workspace ({error})")
@@ -1067,6 +1147,7 @@ def build(repo, revision, dist, installation, settings, visibility, installed_ke
                 active = workspace / "in-progress"
                 active.touch(exist_ok=False)
                 started = time.monotonic()
+                before_times = os.times()
                 try:
                     build_from_snapshot(repo, revision, snapshot, dist, root, workspace, settings, env, installed_key)
                     active.unlink()
@@ -1077,10 +1158,24 @@ def build(repo, revision, dist, installation, settings, visibility, installed_ke
                     if any(dist.glob("*.whl")) or (dist / "identity").exists():
                         raise
                     log(f"persistent workspace unavailable; using a fresh workspace ({error})")
+                except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile):
+                    # The foreground subprocess has exited. Preserve the staged
+                    # sources and ccache, but discard potentially partial objects.
+                    remove_cache_directory(workspace / "native")
+                    active.unlink(missing_ok=True)
+                    raise
                 else:
                     return
                 finally:
                     log(f"wheel preparation took {time.monotonic() - started:.1f}s")
+                    if sys.platform.startswith("linux"):
+                        import resource
+
+                        after_times = os.times()
+                        cpu_seconds = ((after_times.children_user - before_times.children_user)
+                                       + (after_times.children_system - before_times.children_system))
+                        peak_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
+                        log(f"build subprocesses used {cpu_seconds:.1f}s CPU and peaked at {peak_mib:.1f} MiB per process")
                     try:
                         atomic_json(root / "last-build.json", REPORT[-40:])
                     except OSError:
@@ -1120,12 +1215,20 @@ def manage_cache(repo, installation, action):
         }
 
 
+def cache_counters(launcher, env):
+    try:
+        table = output([launcher, "--print-stats"], env=env, timeout=10).decode()
+        return {key: int(count) for key, count in (line.split() for line in table.splitlines())}
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return {}
+
+
 def main():
     _, mode, *args = sys.argv
     repo = Path.cwd().resolve()
     if mode == "wheel":
-        dist, revision, installation, settings, visibility, installed_key = args
-        build(repo, revision, Path(dist).resolve(), installation, json.loads(settings), json.loads(visibility), installed_key)
+        dist, revision, installation, settings, visibility, installed_key, recovery = args
+        build(repo, revision, Path(dist).resolve(), installation, json.loads(settings), json.loads(visibility), installed_key, recovery)
     elif mode == "cache":
         print(json.dumps(manage_cache(repo, *args)))
     else:

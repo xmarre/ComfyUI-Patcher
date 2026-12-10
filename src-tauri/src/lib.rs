@@ -3396,6 +3396,17 @@ async fn materialize_kitchen_override(
     installation: &Installation,
     repo: &ManagedRepo,
 ) -> AppResult<RepoMaterializationState> {
+    materialize_kitchen_override_with_recovery(state, app, operation_id, installation, repo, false).await
+}
+
+async fn materialize_kitchen_override_with_recovery(
+    state: &AppState,
+    app: &AppHandle,
+    operation_id: &str,
+    installation: &Installation,
+    repo: &ManagedRepo,
+    restore_checkpoint: bool,
+) -> AppResult<RepoMaterializationState> {
     if repo.kind != RepoKind::Kitchen {
         return Err(AppError::InvalidInput(
             "Kitchen materialization requires a Kitchen repository".to_string(),
@@ -3424,7 +3435,7 @@ async fn materialize_kitchen_override(
         "building Comfy Kitchen from the managed source checkout before installation",
     );
     let settings = state.db.get_kitchen_build_settings(&installation.id)?;
-    let result = kitchen::materialize_kitchen_project(installation, repo, &settings, |message| {
+    let result = kitchen::materialize_kitchen_project(installation, repo, &settings, restore_checkpoint, |message| {
         log_operation(state, app, operation_id, "materialization", "info", message);
     })
     .await;
@@ -3694,7 +3705,7 @@ async fn restore_checkpoint_with_kitchen_runtime(
                 "previous Comfy Kitchen runtime still matches the restored checkpoint; skipping an unnecessary rebuild",
             );
         } else {
-            materialize_kitchen_override(state, app, operation_id, installation, &restored_repo)
+            materialize_kitchen_override_with_recovery(state, app, operation_id, installation, &restored_repo, true)
                 .await?;
         }
     } else {
@@ -7376,6 +7387,9 @@ async fn kitchen_update_all_is_unchanged(
     if repo.kind != RepoKind::Kitchen || repo.materialization_state.is_none() {
         return Ok(false);
     }
+    if state.db.get_kitchen_build_settings(&installation.id)?.clean_rebuild {
+        return Ok(false);
+    }
     let path = Path::new(&repo.local_path);
     if !path.exists() || !has_git_marker(path) || !is_git_repo(path).await {
         return Ok(false);
@@ -8475,7 +8489,7 @@ async fn recover_kitchen_source_after_lifecycle_failure(
         "warn",
         "Kitchen lifecycle mutation failed after changing runtime ownership; rebuilding the previous managed source revision",
     );
-    materialize_kitchen_override(state, app, operation_id, installation, &recovered_repo)
+    materialize_kitchen_override_with_recovery(state, app, operation_id, installation, &recovered_repo, true)
         .await
         .map(|_| ())
 }
