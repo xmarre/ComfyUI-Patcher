@@ -1,7 +1,7 @@
 name: Diagnose frontend overlay stack typecheck
 on:
   push:
-    branches: [diagnostic/frontend-stack-20261210-queue-history]
+    branches: [diagnostic/frontend-stack-20261211-reconcile]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: '3a435a6f80bfdf590568c70e1944095b86767ec5'
+          ref: 'aa289cf5dc95a7999bf4043f346bca4aacf624de'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -23,17 +23,20 @@ jobs:
           git config user.name "Overlay CI"
           git config user.email "overlay-ci@example.invalid"
           git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-reconcile-20261210:refs/heads/diagnostic-pr-14897
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261210:refs/heads/diagnostic-pr-10841
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261211:refs/heads/diagnostic-pr-10841
           test "$(git rev-parse diagnostic-pr-14897)" = "7065a8d4db84af576354f0b7a81e019ea906319b"
-          test "$(git rev-parse diagnostic-pr-10841)" = "c5ee21296b9cd72bde2cc463f4b09460e63d930d"
+          test "$(git rev-parse diagnostic-pr-10841)" = "8061ef491015f4b9c0448658a08710a8b42848a6"
           git merge --no-ff --no-edit diagnostic-pr-14897
           git merge --no-ff --no-edit diagnostic-pr-10841
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24637-reconcile-20261210:refs/heads/diagnostic-pr-24637
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24731-reconcile-20261210:refs/heads/diagnostic-pr-24731
-          test "$(git rev-parse diagnostic-pr-24637)" = "8f0f5ab4a56ced639d82ac7e10930b68e04629df"
-          test "$(git rev-parse diagnostic-pr-24731)" = "a1c65a6acb656e75f415ab24643bda5eebfdb71d"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24637-reconcile-20261211:refs/heads/diagnostic-pr-24637
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24731-reconcile-20261211:refs/heads/diagnostic-pr-24731
+          test "$(git rev-parse diagnostic-pr-24637)" = "b42198f37c907c9bac17f01c5a3575c2f829a05c"
+          test "$(git rev-parse diagnostic-pr-24731)" = "d17c4c6a92d5c23a7803fd63d79c533b18dae90b"
           git merge --no-ff --no-edit diagnostic-pr-24637
           git merge --no-ff --no-edit diagnostic-pr-24731
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24766-reconcile-20261211:refs/heads/diagnostic-pr-24766
+          test "$(git rev-parse diagnostic-pr-24766)" = "7ad83fbae9d0811c660371c2e627684fc5c8347d"
+          git merge --no-ff --no-edit diagnostic-pr-24766
           git submodule update --init --recursive
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
@@ -72,6 +75,21 @@ jobs:
           src/platform/assets/utils/assetExportPlan.test.ts
           src/renderer/extensions/linearMode/useOutputHistory.test.ts
           src/stores/assetsStore.history.test.ts
+      - name: Targeted canvas, upload and Agent regression suites
+        if: ${{ !cancelled() }}
+        run: >-
+          pnpm exec vitest run
+          src/lib/litegraph/src/LGraphCanvas.startRendering.test.ts
+          src/composables/node/useNodeDragAndDrop.test.ts
+          src/extensions/core/load3d/load3dWidgets.test.ts
+          src/platform/assets/integration/assetDrop.test.ts
+          src/renderer/core/clipboard/usePaste.test.ts
+          src/renderer/extensions/vueNodes/components/LGraphNode.test.ts
+          src/renderer/extensions/vueNodes/composables/useVueNodeDragAndDrop.test.ts
+          src/renderer/extensions/vueNodes/widgets/composables/useImageUploadWidget.test.ts
+          src/scripts/app.test.ts
+          src/utils/eventUtils.test.ts
+          src/workbench/extensions/agent/AgentPanelRoot.test.ts
       - name: Production build
         if: ${{ !cancelled() }}
         run: pnpm build:dist
