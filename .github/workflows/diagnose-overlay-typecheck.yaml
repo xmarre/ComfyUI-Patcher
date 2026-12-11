@@ -1,7 +1,7 @@
 name: Diagnose frontend overlay stack typecheck
 on:
   push:
-    branches: [diagnostic/frontend-stack-20261211-reconcile]
+    branches: [diagnostic/frontend-stack-20261211-selection-resize]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: 'aa289cf5dc95a7999bf4043f346bca4aacf624de'
+          ref: '4ef798107fb8083b48f5d4da7b0aa40af286456f'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -23,19 +23,19 @@ jobs:
           git config user.name "Overlay CI"
           git config user.email "overlay-ci@example.invalid"
           git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-reconcile-20261210:refs/heads/diagnostic-pr-14897
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261211:refs/heads/diagnostic-pr-10841
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-10841
           test "$(git rev-parse diagnostic-pr-14897)" = "7065a8d4db84af576354f0b7a81e019ea906319b"
-          test "$(git rev-parse diagnostic-pr-10841)" = "8061ef491015f4b9c0448658a08710a8b42848a6"
+          test "$(git rev-parse diagnostic-pr-10841)" = "790c3cfef036b2f2208cc18965a721f9b0a7bd7b"
           git merge --no-ff --no-edit diagnostic-pr-14897
           git merge --no-ff --no-edit diagnostic-pr-10841
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24637-reconcile-20261211:refs/heads/diagnostic-pr-24637
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24731-reconcile-20261211:refs/heads/diagnostic-pr-24731
-          test "$(git rev-parse diagnostic-pr-24637)" = "b42198f37c907c9bac17f01c5a3575c2f829a05c"
-          test "$(git rev-parse diagnostic-pr-24731)" = "d17c4c6a92d5c23a7803fd63d79c533b18dae90b"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24637-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24637
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24731-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24731
+          test "$(git rev-parse diagnostic-pr-24637)" = "a42308684871c70b3711e640069afcd072555fc6"
+          test "$(git rev-parse diagnostic-pr-24731)" = "0d53207e75482d20c926bb25eb14a19bbf9b01dd"
           git merge --no-ff --no-edit diagnostic-pr-24637
           git merge --no-ff --no-edit diagnostic-pr-24731
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24766-reconcile-20261211:refs/heads/diagnostic-pr-24766
-          test "$(git rev-parse diagnostic-pr-24766)" = "7ad83fbae9d0811c660371c2e627684fc5c8347d"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24766-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24766
+          test "$(git rev-parse diagnostic-pr-24766)" = "06b9874cde0a821780b1b3a4d64129d9d60b8375"
           git merge --no-ff --no-edit diagnostic-pr-24766
           git submodule update --init --recursive
       - name: Install pnpm
@@ -90,6 +90,9 @@ jobs:
           src/scripts/app.test.ts
           src/utils/eventUtils.test.ts
           src/workbench/extensions/agent/AgentPanelRoot.test.ts
+          src/components/graph/selectionResize/SelectionResizeHandles.test.ts
+          src/components/graph/selectionResize/useSelectionResizeSession.test.ts
+          src/renderer/extensions/vueNodes/composables/useVueNodeResizeTracking.test.ts
       - name: Production build
         if: ${{ !cancelled() }}
         run: pnpm build:dist
