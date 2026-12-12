@@ -1,42 +1,28 @@
-name: Diagnose frontend overlay stack typecheck
+name: Validate frontend PR 24731
 on:
   push:
-    branches: [diagnostic/frontend-stack-20261211-selection-resize]
+    branches: [diagnostic/frontend-pr-24731-20261212]
 permissions:
   contents: read
 jobs:
-  typecheck:
+  validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: '4ef798107fb8083b48f5d4da7b0aa40af286456f'
+          ref: 'c6688aa1d7a04e18d6d56573ba6e283d664a5ea0'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - name: Materialize pinned overlay stack
+      - name: Materialize pinned reconciliation
         shell: bash
         run: |
           set -euxo pipefail
-          git config user.name "Overlay CI"
-          git config user.email "overlay-ci@example.invalid"
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-reconcile-20261210:refs/heads/diagnostic-pr-14897
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-10841
-          test "$(git rev-parse diagnostic-pr-14897)" = "7065a8d4db84af576354f0b7a81e019ea906319b"
-          test "$(git rev-parse diagnostic-pr-10841)" = "790c3cfef036b2f2208cc18965a721f9b0a7bd7b"
-          git merge --no-ff --no-edit diagnostic-pr-14897
-          git merge --no-ff --no-edit diagnostic-pr-10841
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24637-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24637
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24731-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24731
-          test "$(git rev-parse diagnostic-pr-24637)" = "a42308684871c70b3711e640069afcd072555fc6"
-          test "$(git rev-parse diagnostic-pr-24731)" = "0d53207e75482d20c926bb25eb14a19bbf9b01dd"
-          git merge --no-ff --no-edit diagnostic-pr-24637
-          git merge --no-ff --no-edit diagnostic-pr-24731
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24766-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24766
-          test "$(git rev-parse diagnostic-pr-24766)" = "06b9874cde0a821780b1b3a4d64129d9d60b8375"
-          git merge --no-ff --no-edit diagnostic-pr-24766
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24731-reconcile-20261212:refs/heads/diagnostic-pr-24731
+          test "$(git rev-parse diagnostic-pr-24731)" = "972e3ecf29019adc0c3c36051588c8d2bb46fd9a"
+          git merge --ff-only diagnostic-pr-24731
           git submodule update --init --recursive
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
@@ -46,53 +32,27 @@ jobs:
           node-version-file: '.nvmrc'
           package-manager-cache: false
       - name: Install dependencies
-        shell: bash
-        run: |
-          set -euxo pipefail
-          node --version
-          pnpm --version
-          if ! pnpm install --frozen-lockfile; then
-            pnpm install --no-frozen-lockfile
-          fi
-          git status --short
+        run: pnpm install --frozen-lockfile
       - name: Application typecheck
         run: pnpm typecheck
-      - name: Targeted queue, history, assets and API regression suites
+      - name: History and permission regression suites
         if: ${{ !cancelled() }}
         run: >-
           pnpm exec vitest run
           packages/api-client/src/ComfyApi.jobsList.test.ts
           packages/api-client/src/ComfyApi.jobOutputs.test.ts
           packages/api-client/src/jobs/fetchJobs.test.ts
-          src/platform/queue/stores/queueStore.test.ts
-          src/platform/queue/runtime/useReconnectQueueRefresh.test.ts
-          src/stores/executionStore.test.ts
-          src/stores/jobPreviewStore.test.ts
           src/platform/assets/adapters/outputAssetResolver.test.ts
           src/platform/assets/composables/useCloudHistoryResolutions.test.ts
           src/platform/assets/composables/useOutputStacks.history.test.ts
           src/platform/assets/composables/useOutputStacks.test.ts
           src/platform/assets/utils/assetExportPlan.test.ts
+          src/platform/assets/components/AssetCard.test.ts
+          src/platform/assets/components/sidebar/AssetsSidebarTab.test.ts
+          src/platform/workspace/projects/useProjectPermissions.test.ts
+          src/renderer/extensions/linearMode/LinearPreview.test.ts
           src/renderer/extensions/linearMode/useOutputHistory.test.ts
           src/stores/assetsStore.history.test.ts
-      - name: Targeted canvas, upload and Agent regression suites
-        if: ${{ !cancelled() }}
-        run: >-
-          pnpm exec vitest run
-          src/lib/litegraph/src/LGraphCanvas.startRendering.test.ts
-          src/composables/node/useNodeDragAndDrop.test.ts
-          src/extensions/core/load3d/load3dWidgets.test.ts
-          src/platform/assets/integration/assetDrop.test.ts
-          src/renderer/core/clipboard/usePaste.test.ts
-          src/renderer/extensions/vueNodes/components/LGraphNode.test.ts
-          src/renderer/extensions/vueNodes/composables/useVueNodeDragAndDrop.test.ts
-          src/renderer/extensions/vueNodes/widgets/composables/useImageUploadWidget.test.ts
-          src/scripts/app.test.ts
-          src/utils/eventUtils.test.ts
-          src/workbench/extensions/agent/AgentPanelRoot.test.ts
-          src/components/graph/selectionResize/SelectionResizeHandles.test.ts
-          src/components/graph/selectionResize/useSelectionResizeSession.test.ts
-          src/renderer/extensions/vueNodes/composables/useVueNodeResizeTracking.test.ts
       - name: Production build
         if: ${{ !cancelled() }}
         run: pnpm build:dist
