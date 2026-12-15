@@ -1,7 +1,7 @@
 name: Validate frontend drop-bridge review
 on:
   push:
-    branches: [diagnostic/frontend-stack-20261215-review]
+    branches: [diagnostic/frontend-stack-20261215-evening]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: '3559b10326c26307289e8a9688adc90814446f59'
+          ref: '5c9097abbdc87327c293dc54314062fe709300db'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -22,8 +22,8 @@ jobs:
           set -euxo pipefail
           git config user.name "Overlay CI"
           git config user.email "overlay-ci@example.invalid"
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261215-review:refs/heads/diagnostic-pr-10841
-          test "$(git rev-parse diagnostic-pr-10841)" = "3def4911d76ee0b4a80833af05c98767fa3a86c6"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261215-evening:refs/heads/diagnostic-pr-10841
+          test "$(git rev-parse diagnostic-pr-10841)" = "da81f4a5310c90fc2cc7136da53a48695e44cb27"
           git merge --no-ff --no-edit diagnostic-pr-10841
           git submodule update --init --recursive
       - name: Install pnpm
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: '3559b10326c26307289e8a9688adc90814446f59'
+          ref: '5c9097abbdc87327c293dc54314062fe709300db'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -74,8 +74,8 @@ jobs:
           git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/fix/workflow-draft-quota-recovery:refs/heads/diagnostic-pr-14897
           test "$(git rev-parse diagnostic-pr-14897)" = "7065a8d4db84af576354f0b7a81e019ea906319b"
           git merge --no-ff --no-edit diagnostic-pr-14897
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261215-review:refs/heads/diagnostic-pr-10841
-          test "$(git rev-parse diagnostic-pr-10841)" = "3def4911d76ee0b4a80833af05c98767fa3a86c6"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261215-evening:refs/heads/diagnostic-pr-10841
+          test "$(git rev-parse diagnostic-pr-10841)" = "da81f4a5310c90fc2cc7136da53a48695e44cb27"
           git merge --no-ff --no-edit diagnostic-pr-10841
           git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/fix/queue-snapshot-ownership:refs/heads/diagnostic-pr-24637
           test "$(git rev-parse diagnostic-pr-24637)" = "b197fb9964f9a45065aca71f92c1214dcdaa5e54"
@@ -102,7 +102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: '3559b10326c26307289e8a9688adc90814446f59'
+          ref: '5c9097abbdc87327c293dc54314062fe709300db'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -112,8 +112,8 @@ jobs:
           set -euxo pipefail
           git config user.name "Overlay CI"
           git config user.email "overlay-ci@example.invalid"
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261215-review:refs/heads/diagnostic-pr-10841
-          test "$(git rev-parse diagnostic-pr-10841)" = "3def4911d76ee0b4a80833af05c98767fa3a86c6"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261215-evening:refs/heads/diagnostic-pr-10841
+          test "$(git rev-parse diagnostic-pr-10841)" = "da81f4a5310c90fc2cc7136da53a48695e44cb27"
           git merge --ff-only diagnostic-pr-10841
           git submodule update --init --recursive
       - name: Install pnpm
