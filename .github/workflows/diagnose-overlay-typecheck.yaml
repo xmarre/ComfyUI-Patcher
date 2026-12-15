@@ -1,42 +1,30 @@
-name: Diagnose frontend overlay stack typecheck
+name: Diagnose frontend drop-bridge reconciliation
 on:
   push:
-    branches: [diagnostic/frontend-stack-20261211-selection-resize]
+    branches: [diagnostic/frontend-stack-20261215-drop-bridge]
 permissions:
   contents: read
 jobs:
-  typecheck:
+  drop-bridge:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
           repository: Comfy-Org/ComfyUI_frontend
-          ref: '4ef798107fb8083b48f5d4da7b0aa40af286456f'
+          ref: '0e27eb334fc69e5bc0bd645ab7cf4809c00caddf'
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - name: Materialize pinned overlay stack
+      - name: Materialize reconciled PR
         shell: bash
         run: |
           set -euxo pipefail
           git config user.name "Overlay CI"
           git config user.email "overlay-ci@example.invalid"
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-14897-reconcile-20261210:refs/heads/diagnostic-pr-14897
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-10841
-          test "$(git rev-parse diagnostic-pr-14897)" = "7065a8d4db84af576354f0b7a81e019ea906319b"
-          test "$(git rev-parse diagnostic-pr-10841)" = "790c3cfef036b2f2208cc18965a721f9b0a7bd7b"
-          git merge --no-ff --no-edit diagnostic-pr-14897
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261215:refs/heads/diagnostic-pr-10841
+          test "$(git rev-parse diagnostic-pr-10841)" = "37caf62a39b250f1f89b40828a9fba5207b8e8f8"
           git merge --no-ff --no-edit diagnostic-pr-10841
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24637-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24637
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24731-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24731
-          test "$(git rev-parse diagnostic-pr-24637)" = "a42308684871c70b3711e640069afcd072555fc6"
-          test "$(git rev-parse diagnostic-pr-24731)" = "0d53207e75482d20c926bb25eb14a19bbf9b01dd"
-          git merge --no-ff --no-edit diagnostic-pr-24637
-          git merge --no-ff --no-edit diagnostic-pr-24731
-          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-24766-reconcile-20261211-selection-resize:refs/heads/diagnostic-pr-24766
-          test "$(git rev-parse diagnostic-pr-24766)" = "06b9874cde0a821780b1b3a4d64129d9d60b8375"
-          git merge --no-ff --no-edit diagnostic-pr-24766
           git submodule update --init --recursive
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
@@ -46,40 +34,13 @@ jobs:
           node-version-file: '.nvmrc'
           package-manager-cache: false
       - name: Install dependencies
-        shell: bash
-        run: |
-          set -euxo pipefail
-          node --version
-          pnpm --version
-          if ! pnpm install --frozen-lockfile; then
-            pnpm install --no-frozen-lockfile
-          fi
-          git status --short
+        run: pnpm install --frozen-lockfile
       - name: Application typecheck
         run: pnpm typecheck
-      - name: Targeted queue, history, assets and API regression suites
-        if: ${{ !cancelled() }}
-        run: >-
-          pnpm exec vitest run
-          packages/api-client/src/ComfyApi.jobsList.test.ts
-          packages/api-client/src/ComfyApi.jobOutputs.test.ts
-          packages/api-client/src/jobs/fetchJobs.test.ts
-          src/platform/queue/stores/queueStore.test.ts
-          src/platform/queue/runtime/useReconnectQueueRefresh.test.ts
-          src/stores/executionStore.test.ts
-          src/stores/jobPreviewStore.test.ts
-          src/platform/assets/adapters/outputAssetResolver.test.ts
-          src/platform/assets/composables/useCloudHistoryResolutions.test.ts
-          src/platform/assets/composables/useOutputStacks.history.test.ts
-          src/platform/assets/composables/useOutputStacks.test.ts
-          src/platform/assets/utils/assetExportPlan.test.ts
-          src/renderer/extensions/linearMode/useOutputHistory.test.ts
-          src/stores/assetsStore.history.test.ts
       - name: Targeted canvas, upload and Agent regression suites
         if: ${{ !cancelled() }}
         run: >-
           pnpm exec vitest run
-          src/lib/litegraph/src/LGraphCanvas.startRendering.test.ts
           src/composables/node/useNodeDragAndDrop.test.ts
           src/extensions/core/load3d/load3dWidgets.test.ts
           src/platform/assets/integration/assetDrop.test.ts
@@ -90,9 +51,43 @@ jobs:
           src/scripts/app.test.ts
           src/utils/eventUtils.test.ts
           src/workbench/extensions/agent/AgentPanelRoot.test.ts
-          src/components/graph/selectionResize/SelectionResizeHandles.test.ts
-          src/components/graph/selectionResize/useSelectionResizeSession.test.ts
-          src/renderer/extensions/vueNodes/composables/useVueNodeResizeTracking.test.ts
       - name: Production build
         if: ${{ !cancelled() }}
         run: pnpm build:dist
+  sequential-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Comfy-Org/ComfyUI_frontend
+          ref: '0e27eb334fc69e5bc0bd645ab7cf4809c00caddf'
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Materialize six pinned overlay heads
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git config user.name "Overlay CI"
+          git config user.email "overlay-ci@example.invalid"
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/fix/workflow-draft-quota-recovery:refs/heads/diagnostic-pr-14897
+          test "$(git rev-parse diagnostic-pr-14897)" = "7065a8d4db84af576354f0b7a81e019ea906319b"
+          git merge --no-ff --no-edit diagnostic-pr-14897
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/mirror/pr-10841-reconcile-20261215:refs/heads/diagnostic-pr-10841
+          test "$(git rev-parse diagnostic-pr-10841)" = "37caf62a39b250f1f89b40828a9fba5207b8e8f8"
+          git merge --no-ff --no-edit diagnostic-pr-10841
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/fix/queue-snapshot-ownership:refs/heads/diagnostic-pr-24637
+          test "$(git rev-parse diagnostic-pr-24637)" = "b197fb9964f9a45065aca71f92c1214dcdaa5e54"
+          git merge --no-ff --no-edit diagnostic-pr-24637
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/fix/retain-resolved-asset-history:refs/heads/diagnostic-pr-24731
+          test "$(git rev-parse diagnostic-pr-24731)" = "972e3ecf29019adc0c3c36051588c8d2bb46fd9a"
+          git merge --no-ff --no-edit diagnostic-pr-24731
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/fix/retire-obsolete-render-loops:refs/heads/diagnostic-pr-24766
+          test "$(git rev-parse diagnostic-pr-24766)" = "06b9874cde0a821780b1b3a4d64129d9d60b8375"
+          git merge --no-ff --no-edit diagnostic-pr-24766
+          git fetch https://github.com/xmarre/ComfyUI_frontend.git refs/heads/fix/decimal-widget-stepping:refs/heads/diagnostic-pr-25020
+          test "$(git rev-parse diagnostic-pr-25020)" = "ca04b595aa536445e9fe3b29e9cea0df02e77f59"
+          git merge --no-ff --no-edit diagnostic-pr-25020
+          git log -6 --oneline
+          git status --short
