@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -284,6 +286,63 @@ class SnapshotTests(unittest.TestCase):
             counters = dict(line.split() for line in subprocess.check_output(
                 [ccache, "--print-stats"], env=env, text=True).splitlines())
             self.assertGreaterEqual(int(counters["direct_cache_hit"]) + int(counters["preprocessed_cache_hit"]), 2)
+
+
+class NativeFailureTests(unittest.TestCase):
+    def run_build(self, script):
+        return BUILD.build_wheel([sys.executable, "-c", script], None, os.environ.copy())
+
+    def test_compiler_crash_is_reported_before_the_build_exits(self):
+        script = (
+            "import sys, time\n"
+            "print('FAILED: [code=139] ops/kernel.cu.o', file=sys.stderr, flush=True)\n"
+            "time.sleep(1)\nsys.exit(1)\n"
+        )
+        reported = []
+        with patch.object(BUILD, "log", side_effect=lambda message: reported.append((time.monotonic(), message))):
+            with self.assertRaises(BUILD.NativeBuildFailed) as raised:
+                self.run_build(script)
+        self.assertTrue(raised.exception.crashed)
+        self.assertIn("ops/kernel.cu.o", reported[0][1])
+        self.assertGreater(time.monotonic() - reported[0][0], 0.5)
+
+    def test_source_error_is_not_classified_as_a_crash(self):
+        with self.assertRaises(BUILD.NativeBuildFailed) as raised:
+            self.run_build("import sys; sys.exit('FAILED: [code=2] ops/kernel.cu.o')")
+        self.assertFalse(raised.exception.crashed)
+
+    def test_failure_without_a_native_command_keeps_the_process_error(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_build("import sys; sys.exit('dependency error')")
+
+    def attempts_for(self, code):
+        attempts = []
+
+        def build_wheel(command, cwd, env):
+            attempts.append(env.get("CMAKE_BUILD_PARALLEL_LEVEL"))
+            raise BUILD.NativeBuildFailed("kernel.o", code)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            with (
+                patch.object(BUILD, "sync_source", return_value=(source, False)),
+                patch.object(BUILD, "project_requirements"),
+                patch.object(BUILD, "select_managed_cuda", return_value=(None, None, None)),
+                patch.object(BUILD, "verify_staged_source"),
+                patch.object(BUILD, "configure_architectures", return_value=([], True)),
+                patch.object(BUILD, "build_wheel", side_effect=build_wheel),
+                self.assertRaises(BUILD.NativeBuildFailed),
+            ):
+                BUILD.build_from_snapshot(
+                    root, "revision", ({}, {}), root, None, root, {"maxJobs": 12}, os.environ.copy(), "",
+                )
+        return attempts
+
+    def test_only_a_compiler_crash_is_retried_once_with_fewer_jobs(self):
+        self.assertEqual(self.attempts_for(139), ["12", "6"])
+        self.assertEqual(self.attempts_for(2), ["12"])
 
 
 class IsolatedWheelIntegration(unittest.TestCase):
