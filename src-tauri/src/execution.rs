@@ -1,6 +1,7 @@
 use regex::RegexBuilder;
 use std::path::Path;
 use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -43,7 +44,25 @@ fn is_wsl_launcher(program: &str) -> bool {
         })
 }
 
+/// Environment and time limit for a command that must not wait indefinitely.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandBounds<'a> {
+    pub env: &'a [(&'a str, &'a str)],
+    pub limit: Duration,
+}
+
+const WSL_KILL_GRACE: Duration = Duration::from_secs(10);
+
 fn build_command(program: &str, args: &[String], cwd: Option<&Path>) -> std::io::Result<Command> {
+    build_command_with_bounds(program, args, cwd, None)
+}
+
+fn build_command_with_bounds(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    bounds: Option<CommandBounds<'_>>,
+) -> std::io::Result<Command> {
     let cwd_wsl = cwd.and_then(parse_wsl_unc_path);
     let program_wsl = parse_wsl_unc_path(Path::new(program));
 
@@ -81,13 +100,27 @@ fn build_command(program: &str, args: &[String], cwd: Option<&Path>) -> std::io:
             }
             _ => program,
         };
-        command.arg("--exec").arg(effective_program);
+        command.arg("--exec");
+        if let Some(bounds) = bounds {
+            // Killing wsl.exe does not reliably stop the Linux process, and
+            // Windows environment variables do not cross into WSL.
+            command
+                .args(["timeout", "-k"])
+                .arg(WSL_KILL_GRACE.as_secs().to_string())
+                .arg(bounds.limit.as_secs().to_string())
+                .arg("env")
+                .args(bounds.env.iter().map(|(key, value)| format!("{key}={value}")));
+        }
+        command.arg(effective_program);
         command.args(args);
         return Ok(command);
     }
 
     let mut command = Command::new(program);
     command.args(args);
+    if let Some(bounds) = bounds {
+        command.envs(bounds.env.iter().copied());
+    }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -115,6 +148,38 @@ pub async fn output_command(
     let mut command = build_command(program, args, cwd)?;
     configure_hidden_output_command(&mut command);
     command.output().await
+}
+
+pub async fn output_command_bounded(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    bounds: CommandBounds<'_>,
+) -> std::io::Result<Output> {
+    let mut command = build_command_with_bounds(program, args, cwd, Some(bounds))?;
+    configure_hidden_output_command(&mut command);
+    let runs_in_wsl = cwd.and_then(parse_wsl_unc_path).is_some()
+        || parse_wsl_unc_path(Path::new(program)).is_some();
+    // Inside WSL, let the Linux-side limit expire first so it can clean up.
+    let deadline = if runs_in_wsl {
+        bounds.limit + WSL_KILL_GRACE * 2
+    } else {
+        bounds.limit
+    };
+    let started = Instant::now();
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out after {} seconds", bounds.limit.as_secs()),
+        )
+    };
+    let output = tokio::time::timeout(deadline, command.output())
+        .await
+        .map_err(|_| timed_out())??;
+    if runs_in_wsl && !output.status.success() && started.elapsed() >= bounds.limit {
+        return Err(timed_out());
+    }
+    Ok(output)
 }
 
 pub async fn stream_command(
@@ -266,6 +331,40 @@ mod tests {
                 "--points-at",
                 "4f4856de52d9b6067d51eaa4962515bdd7f3f1a7",
                 "refs/remotes/origin",
+            ]
+        );
+    }
+
+    #[test]
+    fn bounded_wsl_command_applies_limit_and_environment_inside_linux() {
+        let command = build_command_with_bounds(
+            "git",
+            &["fetch".to_string(), "origin".to_string()],
+            Some(Path::new(r"\\wsl.localhost\Ubuntu-22.04\home\toor\ComfyUI")),
+            Some(CommandBounds {
+                env: &[("GIT_TERMINAL_PROMPT", "0")],
+                limit: Duration::from_secs(900),
+            }),
+        )
+        .unwrap();
+        let actual = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual[4..],
+            [
+                "--exec",
+                "timeout",
+                "-k",
+                "10",
+                "900",
+                "env",
+                "GIT_TERMINAL_PROMPT=0",
+                "git",
+                "fetch",
+                "origin",
             ]
         );
     }

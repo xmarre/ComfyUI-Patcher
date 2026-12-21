@@ -1,5 +1,7 @@
 use crate::errors::{AppError, AppResult};
-use crate::execution::{output_command, stream_command};
+use crate::execution::{
+    output_command, output_command_bounded, stream_command, CommandBounds,
+};
 use crate::git::rev_parse;
 use crate::models::{
     Installation, KitchenBuildSettings, KitchenRuntimeProbe, ManagedRepo, MaterializationStatus,
@@ -14,6 +16,8 @@ pub const DEFAULT_KITCHEN_REPO_URL: &str = "https://github.com/Comfy-Org/comfy-k
 const KITCHEN_BUILD_SCRIPT: &str = include_str!("managed_kitchen_build.py");
 
 const KITCHEN_DISTRIBUTION_NAME: &str = "comfy-kitchen";
+
+const KITCHEN_PROBE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 const KITCHEN_PROBE_SCRIPT: &str = r#"
 import base64
@@ -221,10 +225,14 @@ async fn probe_kitchen_runtime_inner(
     if smoke {
         args.extend(["native".to_string(), build_visibility(installation)?]);
     }
-    let output = output_command(
+    let output = output_command_bounded(
         &installation.python_exe,
         &args,
         Some(Path::new(&installation.comfy_root)),
+        CommandBounds {
+            env: &[],
+            limit: KITCHEN_PROBE_LIMIT,
+        },
     )
     .await
     .map_err(|error| {

@@ -1245,11 +1245,17 @@ async fn probe_sequential_stack_conflicts(
     installation: &Installation,
     repo: &ManagedRepo,
     tracked_state: &TrackedRepoState,
+    progress: &(dyn Fn(String) + Send + Sync),
 ) -> AppResult<Option<SequentialStackConflict>> {
     validate_overlay_stack(tracked_state)?;
     let path = Path::new(&repo.local_path);
+    progress(format!(
+        "resolving tracked target {}",
+        tracked_state.base.source_input
+    ));
     let base_resolved =
         resolve_existing_base_target(state, installation, repo, tracked_state).await?;
+    progress(format!("fetching {}", base_resolved.summary_label));
     let mut accumulated_head = ensure_preview_target_available(path, &base_resolved).await?;
     let mut prior_prs = Vec::new();
 
@@ -1258,6 +1264,7 @@ async fn probe_sequential_stack_conflicts(
         .iter()
         .filter(|overlay| overlay.enabled)
     {
+        progress(format!("fetching and checking PR #{}", overlay.pr_number));
         let overlay_resolved = resolve_stored_overlay_target(overlay);
         let incoming_head = ensure_preview_target_available(path, &overlay_resolved).await?;
         refresh_stale_overlay_snapshot(state, path, overlay, &incoming_head, &accumulated_head)
@@ -1379,7 +1386,7 @@ async fn preview_tracked_state_application(
 
     let mut conflict_files = Vec::new();
     if !enabled_overlays.is_empty() {
-        match probe_sequential_stack_conflicts(state, installation, repo, tracked_state).await {
+        match probe_sequential_stack_conflicts(state, installation, repo, tracked_state, &|_| {}).await {
             Ok(Some(conflict)) => {
                 conflict_files.extend(conflict.files.clone());
                 warnings.push(sequential_stack_conflict_message(&conflict));
@@ -2534,14 +2541,23 @@ async fn apply_repo_tracking_state_with_override_mode(
     override_mode: ManagedPythonOverrideMode,
 ) -> AppResult<RepoCheckpoint> {
     validate_overlay_stack(tracked_state)?;
-    if let Some(conflict) =
-        probe_sequential_stack_conflicts(state, installation, repo, tracked_state).await?
+    let log_preflight =
+        |message: String| log_operation(state, app, operation_id, "preflight", "info", message);
+    if let Some(conflict) = probe_sequential_stack_conflicts(
+        state,
+        installation,
+        repo,
+        tracked_state,
+        &log_preflight,
+    )
+    .await?
     {
         return Err(AppError::Conflict(sequential_stack_conflict_message(
             &conflict,
         )));
     }
     let previous_kitchen_runtime = if repo.kind == RepoKind::Kitchen {
+        log_preflight("inspecting the installed Comfy Kitchen runtime".to_string());
         match kitchen::probe_kitchen_runtime(installation).await {
             Ok(runtime) => Some(runtime),
             Err(error) => {
@@ -2561,6 +2577,7 @@ async fn apply_repo_tracking_state_with_override_mode(
     } else {
         None
     };
+    log_preflight("inspecting the checkout and creating a checkpoint".to_string());
     let checkpoint = create_checkpoint_if_needed(
         state,
         installation,

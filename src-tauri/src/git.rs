@@ -1,9 +1,13 @@
 use crate::errors::{AppError, AppResult};
-use crate::execution::{output_command, parse_wsl_unc_path};
+use crate::execution::{
+    output_command, output_command_bounded, parse_wsl_unc_path, CommandBounds,
+};
 use crate::models::{DirtyRepoStrategy, RepoActionPreviewCommit, RepoActionPreviewFile};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
 
 const OVERLAY_BASE_REF_ROOT: &str = "refs/patcher/overlay-bases";
 const OVERLAY_HEAD_REF_ROOT: &str = "refs/patcher/overlay-heads";
@@ -133,8 +137,39 @@ fn filter_meaningful_status_entries(entries: Vec<StatusEntry>) -> Vec<StatusEntr
         .collect()
 }
 
+const NETWORK_GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_HTTP_LOW_SPEED_LIMIT", "1"),
+    ("GIT_HTTP_LOW_SPEED_TIME", "120"),
+];
+
+fn network_git_limit(args: &[String]) -> Option<Duration> {
+    let minutes = match args.first()?.as_str() {
+        "ls-remote" => 3,
+        "fetch" => 30,
+        "clone" | "submodule" => 60,
+        _ => return None,
+    };
+    Some(Duration::from_secs(minutes * 60))
+}
+
+/// Network commands have no user interface to wait for: fail on credential
+/// prompts and stalled transfers instead of holding the repository lock.
+async fn git_output(args: &[String], cwd: Option<&Path>) -> AppResult<Output> {
+    let Some(limit) = network_git_limit(args) else {
+        return Ok(output_command("git", args, cwd).await?);
+    };
+    let bounds = CommandBounds {
+        env: NETWORK_GIT_ENV,
+        limit,
+    };
+    output_command_bounded("git", args, cwd, bounds)
+        .await
+        .map_err(|error| AppError::Git(format!("{}\n{error}", args.join(" "))))
+}
+
 async fn run_git_owned(path: &Path, args: &[String]) -> AppResult<String> {
-    let output = output_command("git", args, Some(path)).await?;
+    let output = git_output(args, Some(path)).await?;
     if !output.status.success() {
         return Err(AppError::Git(format!(
             "{}\n{}",
@@ -147,7 +182,7 @@ async fn run_git_owned(path: &Path, args: &[String]) -> AppResult<String> {
 
 pub async fn run_git(path: &Path, args: &[&str]) -> AppResult<String> {
     let args_vec: Vec<String> = args.iter().map(|value| (*value).to_string()).collect();
-    let output = output_command("git", &args_vec, Some(path)).await?;
+    let output = git_output(&args_vec, Some(path)).await?;
     if !output.status.success() {
         return Err(AppError::Git(format!(
             "{}\n{}",
@@ -160,7 +195,7 @@ pub async fn run_git(path: &Path, args: &[&str]) -> AppResult<String> {
 
 async fn run_git_raw(path: &Path, args: &[&str]) -> AppResult<String> {
     let args_vec: Vec<String> = args.iter().map(|value| (*value).to_string()).collect();
-    let output = output_command("git", &args_vec, Some(path)).await?;
+    let output = git_output(&args_vec, Some(path)).await?;
     if !output.status.success() {
         return Err(AppError::Git(format!(
             "{}\n{}",
@@ -193,7 +228,7 @@ pub async fn clean_untracked_paths(path: &Path, paths: &[String]) -> AppResult<(
 
 pub async fn run_git_allow_fail(path: &Path, args: &[&str]) -> AppResult<Option<String>> {
     let args_vec: Vec<String> = args.iter().map(|value| (*value).to_string()).collect();
-    let output = output_command("git", &args_vec, Some(path)).await?;
+    let output = git_output(&args_vec, Some(path)).await?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -204,7 +239,7 @@ pub async fn run_git_allow_fail(path: &Path, args: &[&str]) -> AppResult<Option<
 
 async fn run_git_no_cwd(args: &[&str]) -> AppResult<String> {
     let args_vec: Vec<String> = args.iter().map(|value| (*value).to_string()).collect();
-    let output = output_command("git", &args_vec, None).await?;
+    let output = git_output(&args_vec, None).await?;
     if !output.status.success() {
         return Err(AppError::Git(format!(
             "{}\n{}",
@@ -896,7 +931,7 @@ pub async fn clone_repo(url: &str, dest: &Path) -> AppResult<()> {
         .and_then(|value| value.to_str())
         .ok_or_else(|| AppError::InvalidInput("destination has no final directory name".to_string()))?;
     let args = vec!["clone".to_string(), url.to_string(), dir_name.to_string()];
-    let output = output_command("git", &args, Some(parent)).await?;
+    let output = git_output(&args, Some(parent)).await?;
     if !output.status.success() {
         return Err(AppError::Git(
             String::from_utf8_lossy(&output.stderr).to_string(),
@@ -1286,6 +1321,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn unresponsive_command_fails_at_its_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = format!("http://{}/stalled.git", listener.local_addr().unwrap());
+        let started = std::time::Instant::now();
+        let error = output_command_bounded(
+            "git",
+            &["ls-remote".to_string(), remote],
+            None,
+            CommandBounds {
+                env: &[("NO_PROXY", "127.0.0.1"), ("no_proxy", "127.0.0.1")],
+                limit: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
