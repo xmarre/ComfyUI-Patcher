@@ -21,7 +21,7 @@ use crate::git::{
     merge_abort, merge_no_ff, overlay_snapshot_matches_head, preview_sequential_merge,
     recover_overlay_snapshot_from_declared_base, ref_is_ancestor_of,
     remote_branches_pointing_at, reset_hard,
-    rev_parse, run_git_allow_fail, submodule_update, switch_branch, switch_detached,
+    remove_retired_submodule_checkouts, rev_parse, run_git_allow_fail, submodule_update, switch_branch, switch_detached,
     unmerged_paths, validate_custom_node_dir_name, RepoStatus, SequentialMergePreview,
 };
 use crate::models::*;
@@ -2661,6 +2661,41 @@ async fn apply_repo_tracking_state_with_override_mode(
             }
             _ => None,
         };
+
+        match remove_retired_submodule_checkouts(path).await {
+            Ok(cleanup) => {
+                for submodule in cleanup.removed {
+                    log_operation(
+                        state,
+                        app,
+                        operation_id,
+                        "submodules",
+                        "info",
+                        format!("removed the checkout of retired submodule {submodule}"),
+                    );
+                }
+                for submodule in cleanup.kept_with_local_files {
+                    log_operation(
+                        state,
+                        app,
+                        operation_id,
+                        "submodules",
+                        "warn",
+                        format!(
+                            "kept retired submodule {submodule} because it contains local files; the repository stays dirty until they are moved or removed"
+                        ),
+                    );
+                }
+            }
+            Err(error) => log_operation(
+                state,
+                app,
+                operation_id,
+                "submodules",
+                "warn",
+                format!("could not clean up retired submodule checkouts: {error}"),
+            ),
+        }
 
         let status = inspect_repo(path).await?;
         if write_tracked_target {
