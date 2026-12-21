@@ -3,13 +3,19 @@
 All notable changes to ComfyUI Patcher are documented here. Earlier release notes
 remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patcher/releases) page.
 
-## [Unreleased]
+## [0.1.33] - 2026-12-21
 
 ### Fixed
 
 - Report a failed native compile command immediately during Comfy Kitchen builds instead of appearing idle while the remaining compiler jobs finish. Show the failed file at the start of the operation error.
 - Retry a Comfy Kitchen build once with half the native jobs when a compiler process crashes or is killed. Ordinary compile errors are not retried.
 - Roll back a failed Kitchen update when the previous source checkout and installed runtime already came from different revisions. An unchanged runtime stays in place, and stashed local changes are restored.
+
+### Validation and limitations
+
+- [PR #88](https://github.com/xmarre/ComfyUI-Patcher/pull/88) passed Windows and Linux CI. Regression tests cover immediate crash reporting, crash classification and the single retry with fewer jobs.
+- The rollback change has no end-to-end test.
+- A reproducible compiler crash still fails the build after the retry.
 
 ## [0.1.32] - 2026-12-21
 
