@@ -3662,7 +3662,7 @@ async fn ensure_kitchen_runtime_ready_for_launch(
     Ok(())
 }
 
-fn should_preserve_unmanaged_kitchen_runtime(
+fn should_preserve_kitchen_runtime(
     force_restore: bool,
     previous: Option<&KitchenRuntimeProbe>,
     current: &KitchenRuntimeProbe,
@@ -3680,7 +3680,7 @@ async fn restore_checkpoint_with_kitchen_runtime(
     checkpoint: &RepoCheckpoint,
     restore_stash: bool,
     force_kitchen_runtime_rebuild: bool,
-    previous_unmanaged_runtime: Option<&KitchenRuntimeProbe>,
+    previous_runtime: Option<&KitchenRuntimeProbe>,
 ) -> AppResult<()> {
     let path = Path::new(&repo.local_path);
     if repo.kind != RepoKind::Kitchen {
@@ -3702,6 +3702,30 @@ async fn restore_checkpoint_with_kitchen_runtime(
     if let Some(saved_materialization) = checkpoint.materialization_state.as_ref() {
         let status = inspect_repo(path).await?;
         if status.head_sha.as_deref() != saved_materialization.materialized_head_sha.as_deref() {
+            let current_runtime = match previous_runtime {
+                Some(_) if !force_kitchen_runtime_rebuild => {
+                    kitchen::probe_kitchen_runtime(installation).await.ok()
+                }
+                _ => None,
+            };
+            if let Some(runtime) = current_runtime.filter(|runtime| {
+                should_preserve_kitchen_runtime(
+                    force_kitchen_runtime_rebuild,
+                    previous_runtime,
+                    runtime,
+                )
+            }) {
+                state.db.set_kitchen_runtime(&installation.id, &runtime)?;
+                log_operation(
+                    state,
+                    app,
+                    operation_id,
+                    "rollback",
+                    "warn",
+                    "restored the previous Kitchen source and left the unchanged installed runtime in place; they already came from different revisions before this operation",
+                );
+                return reapply_checkpoint_stash(path, checkpoint, restore_stash).await;
+            }
             return Err(AppError::Conflict(format!(
                 "cannot restore Comfy Kitchen runtime provenance exactly: checkpoint source HEAD {} differs from saved materialized HEAD {}",
                 status.head_sha.as_deref().unwrap_or("unknown"),
@@ -3763,10 +3787,10 @@ async fn restore_checkpoint_with_kitchen_runtime(
     } else {
         let preserved_unmanaged_runtime = if force_kitchen_runtime_rebuild {
             false
-        } else if let Some(previous_runtime) = previous_unmanaged_runtime {
+        } else if let Some(previous_runtime) = previous_runtime {
             match kitchen::probe_kitchen_runtime(installation).await {
                 Ok(current_runtime) => {
-                    let unchanged = should_preserve_unmanaged_kitchen_runtime(
+                    let unchanged = should_preserve_kitchen_runtime(
                         false,
                         Some(previous_runtime),
                         &current_runtime,
@@ -3820,6 +3844,14 @@ async fn restore_checkpoint_with_kitchen_runtime(
         }
     }
 
+    reapply_checkpoint_stash(path, checkpoint, restore_stash).await
+}
+
+async fn reapply_checkpoint_stash(
+    path: &Path,
+    checkpoint: &RepoCheckpoint,
+    restore_stash: bool,
+) -> AppResult<()> {
     if restore_stash && checkpoint.stash_created {
         let stash_ref = checkpoint.stash_ref.as_deref().ok_or_else(|| {
             AppError::Git(
@@ -9862,24 +9894,24 @@ mod kitchen_management_tests {
             probed_at: Some("later".to_string()),
             ..previous.clone()
         };
-        assert!(should_preserve_unmanaged_kitchen_runtime(
+        assert!(should_preserve_kitchen_runtime(
             false,
             Some(&previous),
             &current
         ));
-        assert!(!should_preserve_unmanaged_kitchen_runtime(
+        assert!(!should_preserve_kitchen_runtime(
             true,
             Some(&previous),
             &current
         ));
-        assert!(!should_preserve_unmanaged_kitchen_runtime(
+        assert!(!should_preserve_kitchen_runtime(
             false, None, &current
         ));
         let changed = KitchenRuntimeProbe {
             record_sha256: Some("record-b".to_string()),
             ..current
         };
-        assert!(!should_preserve_unmanaged_kitchen_runtime(
+        assert!(!should_preserve_kitchen_runtime(
             false,
             Some(&previous),
             &changed

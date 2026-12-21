@@ -496,6 +496,34 @@ def project_requirements(source):
     return requirements
 
 
+FAILED_COMMAND = re.compile(rb"FAILED: (?:\[code=(-?\d+)\] )?(\S+)")
+# Shell exit statuses for SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGKILL and SIGSEGV.
+CRASH_CODES = {132, 134, 135, 136, 137, 139}
+
+
+class NativeBuildFailed(ValueError):
+    def __init__(self, target, code):
+        self.crashed = code is not None and (code < 0 or code in CRASH_CODES)
+        reason = "the compiler process crashed or was killed" if self.crashed else "compilation failed"
+        super().__init__(f"{reason} for {target}" + (f" (exit code {code})" if code is not None else ""))
+
+
+def build_wheel(args, cwd, env):
+    """Run the wheel build and report a failed native command as soon as it appears."""
+    failure = None
+    with subprocess.Popen([os.fspath(arg) for arg in args], cwd=cwd, env=env, stderr=subprocess.PIPE) as process:
+        for line in process.stderr:
+            sys.stderr.buffer.write(line)
+            sys.stderr.buffer.flush()
+            match = FAILED_COMMAND.search(line) if failure is None else None
+            if match:
+                target = match[2].decode(errors="replace")
+                failure = NativeBuildFailed(target, int(match[1]) if match[1] else None)
+                log(f"{failure}; waiting for compiler jobs that are already running")
+    if process.returncode:
+        raise failure or subprocess.CalledProcessError(process.returncode, process.args)
+
+
 def pip_python(python, args, *, cwd=None, env=None, capture=False):
     return run([python, "-m", "pip", "--disable-pip-version-check", *args], cwd, env=env, capture=capture)
 
@@ -1083,7 +1111,22 @@ def build_from_snapshot(repo, revision, snapshot, dist, root, workspace, setting
     if dep_key:
         # The PEP 517 environment is already isolated and fully resolved above.
         args.append("--no-build-isolation")
-    pip_python(python, [*args, "."], cwd=source, env=env)
+    command = [python, "-m", "pip", "--disable-pip-version-check", *args, "."]
+    try:
+        build_wheel(command, source, env)
+    except NativeBuildFailed as error:
+        if not error.crashed:
+            raise
+        if native_control:
+            env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(max(1, int(env["CMAKE_BUILD_PARALLEL_LEVEL"]) // 2))
+            log(f"retrying the build once with {env['CMAKE_BUILD_PARALLEL_LEVEL']} native jobs")
+        else:
+            log("retrying the build once")
+        remove_cache_directory(source / "build")
+        if NATIVE_DIRECTORY_VARIABLE in env:
+            remove_cache_directory(workspace / "native")
+            private_dir(workspace / "native")
+        build_wheel(command, source, env)
     if compiler_cache:
         after_stats = cache_counters(compiler_cache, env)
         if before_stats and after_stats:

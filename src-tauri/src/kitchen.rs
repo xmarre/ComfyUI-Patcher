@@ -275,6 +275,14 @@ fn command_failure(context: &str, output: &std::process::Output) -> AppError {
     ))
 }
 
+fn build_failure_summary(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("Kitchen build failed:"))
+}
+
 fn one_built_wheel(build_dir: &Path) -> AppResult<PathBuf> {
     let mut wheels = std::fs::read_dir(build_dir)?
         .filter_map(Result::ok)
@@ -418,10 +426,12 @@ pub async fn materialize_kitchen_project(
         })
         .await?;
         if !output.status.success() {
-            return Err(command_failure(
-                "building Comfy Kitchen source wheel before installation",
-                &output,
-            ));
+            let context = "building Comfy Kitchen source wheel before installation";
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(match build_failure_summary(&stderr) {
+                Some(summary) => command_failure(&format!("{summary}\n{context}"), &output),
+                None => command_failure(context, &output),
+            });
         }
 
         let build_identity_sha256 = match std::fs::read_to_string(build_dir.join("identity")) {
@@ -804,6 +814,16 @@ mod tests {
             created_at: "now".to_string(),
             updated_at: "now".to_string(),
         }
+    }
+
+    #[test]
+    fn build_failure_summary_finds_the_final_build_error() {
+        let stderr = "FAILED: [code=139] ops/a.cu.o\nKitchen build failed: the compiler process crashed\n";
+        assert_eq!(
+            build_failure_summary(stderr),
+            Some("Kitchen build failed: the compiler process crashed")
+        );
+        assert_eq!(build_failure_summary("dependency error"), None);
     }
 
     #[test]
