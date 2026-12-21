@@ -3,6 +3,14 @@
 All notable changes to ComfyUI Patcher are documented here. Earlier release notes
 remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patcher/releases) page.
 
+## [Unreleased]
+
+### Fixed
+
+- Bound Git network commands and Comfy Kitchen runtime inspection so an unresponsive connection, credential prompt or Python import fails the operation instead of leaving it running indefinitely. For WSL installations the limit also applies to the Linux process.
+- Log target resolution, fetches, PR checks, runtime inspection and checkpoint creation before a repository update changes the checkout.
+- Remove leftover checkouts of submodules that the selected revision no longer contains, which made the repository appear dirty and blocked later Comfy Kitchen operations. Checkouts with modified, untracked or ignored files are kept and reported. The submodule's Git data is retained.
+
 ## [0.1.31] - 2026-12-10
 
 ### Fixed

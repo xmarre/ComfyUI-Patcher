@@ -188,6 +188,7 @@ Resolution rules:
   * `hard_reset`
 * fetch + checkout / reset target revision
 * update submodules
+* remove leftover checkouts of submodules absent from the new revision, unless they contain modified, untracked or ignored files
 * run dependency sync
 * persist tracked target state for later update
 * support base-target changes and overlay stacks on the core repo card
@@ -568,6 +569,7 @@ When a managed frontend is configured, **Start / Restart** inject the frontend d
 * stacked PR overlays rely on Git merge commits; the environment used for git execution must allow synthetic commits
 * a WSL-managed frontend repo must be built with a Linux Node toolchain inside WSL, not with Windows `pnpm` / `npm` shims
 * if a managed frontend repo and ComfyUI install live on different filesystems, replacement / backup handling is designed to avoid cross-device rename failures by backing up beside the target path
+* Git network commands have time limits: 3 minutes for remote queries, 30 for fetches, 60 for clones and submodule updates; HTTP transfers with no data for 120 seconds fail earlier. Git cannot prompt for credentials on a terminal, so private remotes need a configured credential helper. Each Kitchen runtime inspection is limited to 5 minutes. Local Git commands, dependency installs and builds have no time limit
 * Comfy Kitchen source builds require the native compiler/toolchain expected by the selected upstream Kitchen backend
 * managed Kitchen source targets are restricted to the official Comfy-Org/comfy-kitchen remote; unrelated remotes are rejected rather than being treated as interchangeable runtime providers
 

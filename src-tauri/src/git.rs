@@ -1,9 +1,13 @@
 use crate::errors::{AppError, AppResult};
-use crate::execution::{output_command, parse_wsl_unc_path};
+use crate::execution::{
+    output_command, output_command_bounded, parse_wsl_unc_path, CommandBounds,
+};
 use crate::models::{DirtyRepoStrategy, RepoActionPreviewCommit, RepoActionPreviewFile};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
 
 const OVERLAY_BASE_REF_ROOT: &str = "refs/patcher/overlay-bases";
 const OVERLAY_HEAD_REF_ROOT: &str = "refs/patcher/overlay-heads";
@@ -133,8 +137,39 @@ fn filter_meaningful_status_entries(entries: Vec<StatusEntry>) -> Vec<StatusEntr
         .collect()
 }
 
+const NETWORK_GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_HTTP_LOW_SPEED_LIMIT", "1"),
+    ("GIT_HTTP_LOW_SPEED_TIME", "120"),
+];
+
+fn network_git_limit(args: &[String]) -> Option<Duration> {
+    let minutes = match args.first()?.as_str() {
+        "ls-remote" => 3,
+        "fetch" => 30,
+        "clone" | "submodule" => 60,
+        _ => return None,
+    };
+    Some(Duration::from_secs(minutes * 60))
+}
+
+/// Network commands have no user interface to wait for: fail on credential
+/// prompts and stalled transfers instead of holding the repository lock.
+async fn git_output(args: &[String], cwd: Option<&Path>) -> AppResult<Output> {
+    let Some(limit) = network_git_limit(args) else {
+        return Ok(output_command("git", args, cwd).await?);
+    };
+    let bounds = CommandBounds {
+        env: NETWORK_GIT_ENV,
+        limit,
+    };
+    output_command_bounded("git", args, cwd, bounds)
+        .await
+        .map_err(|error| AppError::Git(format!("{}\n{error}", args.join(" "))))
+}
+
 async fn run_git_owned(path: &Path, args: &[String]) -> AppResult<String> {
-    let output = output_command("git", args, Some(path)).await?;
+    let output = git_output(args, Some(path)).await?;
     if !output.status.success() {
         return Err(AppError::Git(format!(
             "{}\n{}",
@@ -147,7 +182,7 @@ async fn run_git_owned(path: &Path, args: &[String]) -> AppResult<String> {
 
 pub async fn run_git(path: &Path, args: &[&str]) -> AppResult<String> {
     let args_vec: Vec<String> = args.iter().map(|value| (*value).to_string()).collect();
-    let output = output_command("git", &args_vec, Some(path)).await?;
+    let output = git_output(&args_vec, Some(path)).await?;
     if !output.status.success() {
         return Err(AppError::Git(format!(
             "{}\n{}",
@@ -160,7 +195,7 @@ pub async fn run_git(path: &Path, args: &[&str]) -> AppResult<String> {
 
 async fn run_git_raw(path: &Path, args: &[&str]) -> AppResult<String> {
     let args_vec: Vec<String> = args.iter().map(|value| (*value).to_string()).collect();
-    let output = output_command("git", &args_vec, Some(path)).await?;
+    let output = git_output(&args_vec, Some(path)).await?;
     if !output.status.success() {
         return Err(AppError::Git(format!(
             "{}\n{}",
@@ -193,7 +228,7 @@ pub async fn clean_untracked_paths(path: &Path, paths: &[String]) -> AppResult<(
 
 pub async fn run_git_allow_fail(path: &Path, args: &[&str]) -> AppResult<Option<String>> {
     let args_vec: Vec<String> = args.iter().map(|value| (*value).to_string()).collect();
-    let output = output_command("git", &args_vec, Some(path)).await?;
+    let output = git_output(&args_vec, Some(path)).await?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -204,7 +239,7 @@ pub async fn run_git_allow_fail(path: &Path, args: &[&str]) -> AppResult<Option<
 
 async fn run_git_no_cwd(args: &[&str]) -> AppResult<String> {
     let args_vec: Vec<String> = args.iter().map(|value| (*value).to_string()).collect();
-    let output = output_command("git", &args_vec, None).await?;
+    let output = git_output(&args_vec, None).await?;
     if !output.status.success() {
         return Err(AppError::Git(format!(
             "{}\n{}",
@@ -896,7 +931,7 @@ pub async fn clone_repo(url: &str, dest: &Path) -> AppResult<()> {
         .and_then(|value| value.to_str())
         .ok_or_else(|| AppError::InvalidInput("destination has no final directory name".to_string()))?;
     let args = vec!["clone".to_string(), url.to_string(), dir_name.to_string()];
-    let output = output_command("git", &args, Some(parent)).await?;
+    let output = git_output(&args, Some(parent)).await?;
     if !output.status.success() {
         return Err(AppError::Git(
             String::from_utf8_lossy(&output.stderr).to_string(),
@@ -1042,6 +1077,98 @@ pub async fn reset_hard(path: &Path, target: &str) -> AppResult<()> {
 pub async fn submodule_update(path: &Path) -> AppResult<()> {
     run_git(path, &["submodule", "update", "--init", "--recursive"]).await?;
     Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RetiredSubmoduleCleanup {
+    pub removed: Vec<String>,
+    pub kept_with_local_files: Vec<String>,
+}
+
+/// Git leaves a populated submodule directory behind when the new revision no
+/// longer contains that submodule. Only the checkout is removed: its repository
+/// under the superproject's Git directory keeps all commits, refs and stashes.
+pub async fn remove_retired_submodule_checkouts(
+    path: &Path,
+) -> AppResult<RetiredSubmoduleCleanup> {
+    let mut cleanup = RetiredSubmoduleCleanup::default();
+    for entry in inspect_repo(path).await?.untracked_files {
+        let Some(relative) = entry.strip_suffix('/') else {
+            continue;
+        };
+        if !is_absorbed_submodule_checkout(path, relative).await? {
+            continue;
+        }
+        if submodule_checkout_has_local_files(path, relative).await? {
+            cleanup.kept_with_local_files.push(relative.to_string());
+            continue;
+        }
+        run_git(
+            path,
+            &["--literal-pathspecs", "clean", "-ffdxq", "--", relative],
+        )
+        .await?;
+        cleanup.removed.push(relative.to_string());
+    }
+    Ok(cleanup)
+}
+
+async fn is_absorbed_submodule_checkout(path: &Path, relative: &str) -> AppResult<bool> {
+    const LOCATION: [&str; 5] = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-dir",
+        "--git-common-dir",
+    ];
+    let parent = run_git(path, &LOCATION).await?;
+    let mut args = vec!["-C", relative];
+    args.extend(LOCATION);
+    let Some(child) = run_git_allow_fail(path, &args).await? else {
+        return Ok(false);
+    };
+    let (parent, child) = (
+        parent.lines().collect::<Vec<_>>(),
+        child.lines().collect::<Vec<_>>(),
+    );
+    let ([parent_root, parent_git_dir, _], [root, git_dir, common_dir]) =
+        (parent.as_slice(), child.as_slice())
+    else {
+        return Ok(false);
+    };
+    Ok(*root == format!("{parent_root}/{relative}")
+        && git_dir.starts_with(&format!("{parent_git_dir}/modules/"))
+        && git_dir == common_dir)
+}
+
+async fn submodule_checkout_has_local_files(path: &Path, relative: &str) -> AppResult<bool> {
+    let own = run_git(
+        path,
+        &[
+            "-C",
+            relative,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await?;
+    let nested = run_git(
+        path,
+        &[
+            "-C",
+            relative,
+            "submodule",
+            "--quiet",
+            "foreach",
+            "--recursive",
+            "git status --porcelain --untracked-files=all --ignored --ignore-submodules=none",
+        ],
+    )
+    .await?;
+    Ok(!own.is_empty() || !nested.is_empty())
 }
 
 pub async fn ls_remote_head(path: &Path, name: &str) -> AppResult<bool> {
@@ -1286,6 +1413,112 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn repo_with_retired_submodule() -> (TestRepo, TestRepo, TestRepo) {
+        let init = |repo: &TestRepo| {
+            repo.git(&["init", "-q"]);
+            repo.git(&["config", "user.name", "Test"]);
+            repo.git(&["config", "user.email", "test@example.invalid"]);
+            repo.git(&["config", "commit.gpgsign", "false"]);
+        };
+        let add = |repo: &TestRepo, source: &TestRepo, target: &str| {
+            let source = source.path().to_string_lossy().replace('\\', "/");
+            repo.git(&[
+                "-c", "protocol.file.allow=always", "submodule", "add", "-q", &source, target,
+            ]);
+            repo.git(&["commit", "-qm", "add submodule"]);
+        };
+        let nested = TestRepo::new();
+        init(&nested);
+        std::fs::write(nested.path().join(".gitignore"), "*.log\n").unwrap();
+        nested.git(&["add", "."]);
+        nested.git(&["commit", "-qm", "nested"]);
+
+        let library = TestRepo::new();
+        init(&library);
+        std::fs::write(library.path().join("kernel.o"), "tracked").unwrap();
+        library.git(&["add", "."]);
+        library.git(&["commit", "-qm", "library"]);
+        add(&library, &nested, "deps/nested");
+
+        let repo = TestRepo::new();
+        init(&repo);
+        std::fs::write(repo.path().join(".gitignore"), "*.o\n").unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "base"]);
+        add(&repo, &library, "third_party/library");
+        repo.git(&[
+            "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", "--recursive",
+        ]);
+        repo.git(&["switch", "-q", "--detach", "HEAD~1"]);
+        assert!(repo.path().join("third_party/library/.git").is_file());
+        (repo, library, nested)
+    }
+
+    #[tokio::test]
+    async fn retired_submodule_checkout_is_removed_and_recoverable() {
+        let (repo, _library, _nested) = repo_with_retired_submodule();
+        assert!(inspect_repo(repo.path()).await.unwrap().is_dirty);
+
+        let cleanup = remove_retired_submodule_checkouts(repo.path()).await.unwrap();
+
+        assert_eq!(cleanup.removed, ["third_party/library"]);
+        assert!(!repo.path().join("third_party/library").exists());
+        assert!(!inspect_repo(repo.path()).await.unwrap().is_dirty);
+
+        repo.git(&["switch", "-q", "-"]);
+        repo.git(&["submodule", "update", "-q", "--init", "--recursive"]);
+        assert!(repo.path().join("third_party/library/kernel.o").is_file());
+    }
+
+    #[tokio::test]
+    async fn retired_submodule_checkout_with_nested_ignored_file_is_kept() {
+        let (repo, _library, _nested) = repo_with_retired_submodule();
+        let local = repo.path().join("third_party/library/deps/nested/run.log");
+        std::fs::write(&local, "local").unwrap();
+
+        let cleanup = remove_retired_submodule_checkouts(repo.path()).await.unwrap();
+
+        assert_eq!(cleanup.kept_with_local_files, ["third_party/library"]);
+        assert!(cleanup.removed.is_empty());
+        assert!(local.is_file());
+    }
+
+    #[tokio::test]
+    async fn independent_clone_and_submodule_worktree_are_not_retired_submodules() {
+        let (repo, library, _nested) = repo_with_retired_submodule();
+        let source = library.path().to_string_lossy().replace('\\', "/");
+        repo.git(&["clone", "-q", &source, "own-clone"]);
+        repo.git(&[
+            "-C", "third_party/library", "worktree", "add", "-q", "--detach", "../../own-worktree",
+        ]);
+
+        let cleanup = remove_retired_submodule_checkouts(repo.path()).await.unwrap();
+
+        assert_eq!(cleanup.removed, ["third_party/library"]);
+        assert!(repo.path().join("own-clone/kernel.o").is_file());
+        assert!(repo.path().join("own-worktree/kernel.o").is_file());
+    }
+
+    #[tokio::test]
+    async fn unresponsive_command_fails_at_its_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = format!("http://{}/stalled.git", listener.local_addr().unwrap());
+        let started = std::time::Instant::now();
+        let error = output_command_bounded(
+            "git",
+            &["ls-remote".to_string(), remote],
+            None,
+            CommandBounds {
+                env: &[("NO_PROXY", "127.0.0.1"), ("no_proxy", "127.0.0.1")],
+                limit: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
