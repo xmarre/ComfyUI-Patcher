@@ -18,7 +18,7 @@ use crate::git::{
     apply_stash, apply_stash_keep, canonicalize_remote, checkout_paths, checkout_stack, clean_untracked_paths,
     clone_repo, commits_between, diff_name_status, ensure_clean_or_apply_strategy, fetch_origin,
     fetch_origin_with_pull_requests, fetch_refspec, inspect_repo, is_git_repo,
-    join_custom_node_path, overlay_snapshot_matches_head, pull_request_head_ref,
+    join_custom_node_path, origin_remote, overlay_snapshot_matches_head, pull_request_head_ref,
     recover_overlay_snapshot_from_declared_base, ref_is_ancestor_of,
     remote_branches_pointing_at, reset_hard,
     remove_retired_submodule_checkouts, rev_parse, run_git_allow_fail,
@@ -30,17 +30,14 @@ use crate::github::GithubClient;
 use crate::models::*;
 use crate::stack::validate_overlay_stack;
 use crate::state::AppState;
-use crate::util::{detect_env_kind, infer_python};
+use crate::util::{detect_env_kind, infer_python, run_concurrently};
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
 const STACK_TRACKING_VERSION: u32 = 1;
 const STACK_BRANCH_NAME: &str = "patcher/stack";
-const RECONCILE_SCAN_CONCURRENCY: usize = 8;
+const REPO_SCAN_CONCURRENCY: usize = 8;
 
 fn emit_operation(
     app: &AppHandle,
@@ -328,6 +325,40 @@ async fn finish_dependency_sync_with_cleanup(
     }
 }
 
+/// Lists the directories under custom_nodes that contain a `.git` entry.
+fn custom_node_git_dirs(custom_nodes_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(custom_nodes_dir)? {
+        match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                if path.is_dir() && has_git_marker(&path) {
+                    paths.push(path);
+                }
+            }
+            Err(err) => eprintln!(
+                "failed to read an entry under {}: {err}",
+                custom_nodes_dir.to_string_lossy()
+            ),
+        }
+    }
+    Ok(paths)
+}
+
+/// Inspects several checkouts concurrently. The status is `None` for a path
+/// that is not the root of a Git repository.
+async fn inspect_git_repos(paths: Vec<PathBuf>) -> Vec<(PathBuf, AppResult<Option<RepoStatus>>)> {
+    run_concurrently(paths, REPO_SCAN_CONCURRENCY, |path| async move {
+        let status = if is_git_repo(&path).await {
+            inspect_repo(&path).await.map(Some)
+        } else {
+            Ok(None)
+        };
+        (path, status)
+    })
+    .await
+}
+
 async fn discover_repositories_for_installation(
     state: &AppState,
     installation: &Installation,
@@ -429,28 +460,10 @@ async fn discover_repositories_for_installation(
             candidates.push(path);
         }
 
-        let semaphore = Arc::new(Semaphore::new(RECONCILE_SCAN_CONCURRENCY));
-        let mut tasks = JoinSet::new();
-        for path in candidates {
-            let semaphore = semaphore.clone();
-            tasks.spawn(async move {
-                let _permit = semaphore.acquire_owned().await.map_err(|error| {
-                    AppError::Io(format!("reconcile scan semaphore closed: {error}"))
-                })?;
-                if !is_git_repo(&path).await {
-                    return Ok::<Option<(PathBuf, RepoStatus)>, AppError>(None);
-                }
-                let status = inspect_repo(&path).await?;
-                Ok(Some((path, status)))
-            });
-        }
-
         let mut inspected_repos = Vec::new();
-        while let Some(result) = tasks.join_next().await {
-            if let Some(discovered) = result
-                .map_err(|error| AppError::Io(format!("reconcile scan task failed: {error}")))??
-            {
-                inspected_repos.push(discovered);
+        for (path, status) in inspect_git_repos(candidates).await {
+            if let Some(status) = status? {
+                inspected_repos.push((path, status));
             }
         }
         inspected_repos.sort_by(|(left, _), (right, _)| left.cmp(right));
@@ -520,8 +533,11 @@ async fn discover_custom_node_repos_best_effort(
         return Ok(custom_node_repos);
     }
 
-    let entries = match std::fs::read_dir(&custom_nodes_dir) {
-        Ok(entries) => entries,
+    let paths = match custom_node_git_dirs(&custom_nodes_dir) {
+        Ok(paths) => paths
+            .into_iter()
+            .filter(|path| !ignored_paths.contains(path.to_string_lossy().as_ref()))
+            .collect(),
         Err(err) => {
             eprintln!(
                 "failed to scan custom_nodes directory {} during registry browsing: {}",
@@ -532,36 +548,17 @@ async fn discover_custom_node_repos_best_effort(
         }
     };
 
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                eprintln!(
-                    "failed to read an entry under {} during registry browsing: {}",
-                    custom_nodes_dir.to_string_lossy(),
-                    err
-                );
-                continue;
-            }
-        };
-        let path = entry.path();
+    for (path, status) in inspect_git_repos(paths).await {
         let path_string = path.to_string_lossy().to_string();
-        if ignored_paths.contains(&path_string)
-            || !path.is_dir()
-            || !has_git_marker(&path)
-            || !is_git_repo(&path).await
-        {
-            continue;
-        }
-
         let display_name = path
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("custom-node")
             .to_string();
 
-        let status = match inspect_repo(&path).await {
-            Ok(status) => status,
+        let status = match status {
+            Ok(Some(status)) => status,
+            Ok(None) => continue,
             Err(err) => {
                 eprintln!(
                     "skipping unreadable custom node repo {} during registry browsing: {}",
@@ -2733,82 +2730,101 @@ fn stack_operation_summary(action: &str, repo: &ManagedRepo) -> String {
     format!("{action} for {}", repo.display_name)
 }
 
+/// Reads the `origin` remote of every installed custom node checkout.
+async fn installed_custom_node_remotes(
+    custom_nodes_dir: &Path,
+) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let paths = custom_node_git_dirs(custom_nodes_dir)?;
+    let remotes = run_concurrently(paths, REPO_SCAN_CONCURRENCY, |path| async move {
+        let remote = origin_remote(&path).await;
+        (path, remote)
+    })
+    .await;
+    Ok(remotes
+        .into_iter()
+        .filter_map(|(path, remote)| match remote {
+            Ok(remote) => Some((path, remote?)),
+            Err(err) => {
+                eprintln!(
+                    "skipping unreadable custom node repo {} during custom node remote-match probe: {err}",
+                    path.to_string_lossy()
+                );
+                None
+            }
+        })
+        .collect())
+}
+
 async fn find_existing_custom_node_repo_by_remote(
     state: &AppState,
     installation: &Installation,
     resolved: &ResolvedTarget,
 ) -> AppResult<Option<ManagedRepo>> {
     let target_remote = canonical_target_remote(resolved)?;
-    let mut matches: Vec<ManagedRepo> = Vec::new();
-
     let custom_nodes_dir = PathBuf::from(&installation.custom_nodes_dir);
-    if custom_nodes_dir.exists() {
-        let entries = match std::fs::read_dir(&custom_nodes_dir) {
-            Ok(entries) => entries,
+    if !custom_nodes_dir.exists() {
+        return Ok(None);
+    }
+    let installed = match installed_custom_node_remotes(&custom_nodes_dir).await {
+        Ok(installed) => installed,
+        Err(err) => {
+            eprintln!(
+                "failed to scan custom_nodes directory {} during custom node remote-match probe: {}",
+                custom_nodes_dir.to_string_lossy(),
+                err
+            );
+            return Ok(None);
+        }
+    };
+    let remote_aliases = state
+        .manager_registry
+        .remote_aliases(
+            installed
+                .iter()
+                .map(|(_, remote)| remote.clone())
+                .filter(|remote| *remote != target_remote),
+        )
+        .await;
+    let candidates = installed
+        .into_iter()
+        .filter(|(_, remote)| {
+            *remote == target_remote
+                || remote_aliases
+                    .get(remote)
+                    .is_some_and(|aliases| aliases.contains(&target_remote))
+        })
+        .map(|(path, _)| path)
+        .collect();
+
+    let mut matches: Vec<ManagedRepo> = Vec::new();
+    for (path, status) in inspect_git_repos(candidates).await {
+        let status = match status {
+            Ok(Some(status)) => status,
+            Ok(None) => continue,
             Err(err) => {
                 eprintln!(
-                    "failed to scan custom_nodes directory {} during custom node remote-match probe: {}",
-                    custom_nodes_dir.to_string_lossy(),
+                    "skipping unreadable custom node repo {} during custom node remote-match probe: {}",
+                    path.to_string_lossy(),
                     err
                 );
-                return Ok(None);
+                continue;
             }
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    eprintln!(
-                        "failed to read an entry under {} during custom node remote-match probe: {}",
-                        custom_nodes_dir.to_string_lossy(),
-                        err
-                    );
-                    continue;
-                }
-            };
-            let path = entry.path();
-            if !path.is_dir() || !is_git_repo(&path).await {
-                continue;
-            }
-            let status = match inspect_repo(&path).await {
-                Ok(status) => status,
-                Err(err) => {
-                    eprintln!(
-                        "skipping unreadable custom node repo {} during custom node remote-match probe: {}",
-                        path.to_string_lossy(),
-                        err
-                    );
-                    continue;
-                }
-            };
-            let Some(live_remote) = status.origin_url.as_deref().and_then(canonicalize_remote)
-            else {
-                continue;
-            };
-            let remote_aliases = if live_remote == target_remote {
-                vec![live_remote.clone()]
-            } else {
-                state.manager_registry.remote_aliases(&live_remote).await
-            };
-            if !remote_aliases.iter().any(|value| value == &target_remote) {
-                continue;
-            }
-            let repo = state.db.upsert_repo(
-                &installation.id,
-                RepoKind::CustomNode,
-                path.file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("custom-node"),
-                &path.to_string_lossy(),
-                status.origin_url.as_deref(),
-                status.head_sha.as_deref(),
-                status.branch.as_deref(),
-                status.is_detached,
-                repo_has_tracked_local_changes(&status),
-            )?;
-            if !matches.iter().any(|existing| existing.id == repo.id) {
-                matches.push(repo);
-            }
+        let repo = state.db.upsert_repo(
+            &installation.id,
+            RepoKind::CustomNode,
+            path.file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("custom-node"),
+            &path.to_string_lossy(),
+            status.origin_url.as_deref(),
+            status.head_sha.as_deref(),
+            status.branch.as_deref(),
+            status.is_detached,
+            repo_has_tracked_local_changes(&status),
+        )?;
+        if !matches.iter().any(|existing| existing.id == repo.id) {
+            matches.push(repo);
         }
     }
 
@@ -3689,8 +3705,10 @@ enum ManagedPythonOverrideMode {
 fn should_reassert_managed_kitchen_override(
     repo_kind: &RepoKind,
     mode: ManagedPythonOverrideMode,
+    ran_dependency_steps: bool,
 ) -> bool {
-    mode == ManagedPythonOverrideMode::Immediate
+    ran_dependency_steps
+        && mode == ManagedPythonOverrideMode::Immediate
         && matches!(repo_kind, RepoKind::Core | RepoKind::CustomNode)
 }
 
@@ -3761,12 +3779,17 @@ async fn maybe_sync_dependencies_with_override_mode(
         plan.clone()
     };
 
-    let dependency_result = if protected_plan.steps.is_empty() {
-        Ok(())
-    } else {
+    let has_dependency_steps = !protected_plan.steps.is_empty();
+    let dependency_result = if has_dependency_steps {
         execute_dependency_sync(&protected_plan).await
+    } else {
+        Ok(())
     };
-    let override_result = if should_reassert_managed_kitchen_override(&repo.kind, override_mode) {
+    let override_result = if should_reassert_managed_kitchen_override(
+        &repo.kind,
+        override_mode,
+        has_dependency_steps,
+    ) {
         reassert_managed_kitchen_override_if_needed(state, app, operation_id, installation).await
     } else {
         Ok(())
@@ -4198,6 +4221,10 @@ async fn collect_manager_custom_node_items(
 ) -> AppResult<Vec<ManagerRegistryCustomNode>> {
     let discovered_custom_nodes =
         discover_custom_node_repos_best_effort(state, installation).await?;
+    let discovered_paths = discovered_custom_nodes
+        .iter()
+        .map(|repo| repo.local_path.as_str())
+        .collect::<HashSet<_>>();
 
     let mut tracking_managed_dirs: HashMap<String, Vec<String>> = HashMap::new();
     let mut present_non_git_dirs: HashMap<String, Vec<String>> = HashMap::new();
@@ -4224,13 +4251,16 @@ async fn collect_manager_custom_node_items(
                     let Some(dir_name) = path.file_name().and_then(|value| value.to_str()) else {
                         continue;
                     };
+                    let path_string = path.to_string_lossy().to_string();
+                    if discovered_paths.contains(path_string.as_str()) {
+                        continue;
+                    }
                     let has_tracking = path.join(".tracking").is_file();
                     let has_git = has_git_marker(&path);
                     let key = dir_name.to_ascii_lowercase();
                     if has_git && is_git_repo(&path).await {
                         continue;
                     }
-                    let path_string = path.to_string_lossy().to_string();
                     if has_tracking {
                         tracking_managed_dirs
                             .entry(key)
@@ -4254,6 +4284,14 @@ async fn collect_manager_custom_node_items(
         }
     }
 
+    let remote_aliases = state
+        .manager_registry
+        .remote_aliases(
+            discovered_custom_nodes
+                .iter()
+                .filter_map(|repo| repo.canonical_remote.as_deref().and_then(canonicalize_remote)),
+        )
+        .await;
     let mut installed_by_remote: HashMap<String, Option<ManagedRepo>> = HashMap::new();
     for repo in discovered_custom_nodes {
         if let Some(remote) = repo
@@ -4261,8 +4299,7 @@ async fn collect_manager_custom_node_items(
             .as_deref()
             .and_then(canonicalize_remote)
         {
-            let remote_aliases = state.manager_registry.remote_aliases(&remote).await;
-            for alias in remote_aliases {
+            for alias in remote_aliases.get(&remote).cloned().unwrap_or_default() {
                 match installed_by_remote.entry(alias) {
                     Entry::Vacant(slot) => {
                         slot.insert(Some(repo.clone()));
@@ -5666,6 +5703,14 @@ async fn execute_install_or_patch_custom_node(
         )
         .await?;
         let custom_nodes_dir = PathBuf::from(&installation.custom_nodes_dir);
+        log_operation(
+            state,
+            app,
+            operation_id,
+            "preflight",
+            "info",
+            "checking whether the repository is already installed",
+        );
         let existing_repo_match =
             find_existing_custom_node_repo_by_remote(state, installation, &resolved).await?;
         if let (Some(requested), Some(repo)) = (
@@ -9681,19 +9726,28 @@ mod kitchen_management_tests {
     fn managed_python_override_policy_is_immediate_only_for_single_python_repo_ops() {
         assert!(should_reassert_managed_kitchen_override(
             &RepoKind::Core,
-            ManagedPythonOverrideMode::Immediate
+            ManagedPythonOverrideMode::Immediate,
+            true
         ));
         assert!(should_reassert_managed_kitchen_override(
             &RepoKind::CustomNode,
-            ManagedPythonOverrideMode::Immediate
+            ManagedPythonOverrideMode::Immediate,
+            true
         ));
         assert!(!should_reassert_managed_kitchen_override(
             &RepoKind::Core,
-            ManagedPythonOverrideMode::Deferred
+            ManagedPythonOverrideMode::Deferred,
+            true
         ));
         assert!(!should_reassert_managed_kitchen_override(
             &RepoKind::Kitchen,
-            ManagedPythonOverrideMode::Immediate
+            ManagedPythonOverrideMode::Immediate,
+            true
+        ));
+        assert!(!should_reassert_managed_kitchen_override(
+            &RepoKind::CustomNode,
+            ManagedPythonOverrideMode::Immediate,
+            false
         ));
     }
 

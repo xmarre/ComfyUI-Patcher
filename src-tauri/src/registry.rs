@@ -1,16 +1,22 @@
 use crate::errors::AppResult;
 use crate::git::canonicalize_remote;
 use crate::models::{ResolvedTarget, TargetKind};
-use crate::util::slugify;
+use crate::util::{run_concurrently, slugify};
 use regex::Regex;
 use serde::Deserialize;
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const MANAGER_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/Comfy-Org/ComfyUI-Manager/refs/heads/main/custom-node-list.json";
 const REGISTRY_TTL: Duration = Duration::from_secs(60 * 30);
+const ALIAS_LOOKUP_CONCURRENCY: usize = 16;
+const ALIAS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct ManagerRegistryClient {
@@ -93,35 +99,46 @@ impl ManagerRegistryClient {
         Ok(entries)
     }
 
-    pub async fn remote_aliases(&self, canonical_remote: &str) -> Vec<String> {
-        let canonical_remote = match canonicalize_remote(canonical_remote) {
-            Some(value) => value,
-            None => return Vec::new(),
-        };
-
-        if let Some(cached) = self
-            .remote_alias_cache
-            .lock()
-            .await
-            .get(&canonical_remote)
-            .cloned()
+    /// Resolves the URLs that identify each repository. GitHub redirects a
+    /// renamed repository, so an installed remote can have a second URL.
+    ///
+    /// The lookup is best effort. A remote without a definite answer is known
+    /// only by its own URL and is looked up again the next time.
+    pub async fn remote_aliases(
+        &self,
+        canonical_remotes: impl IntoIterator<Item = String>,
+    ) -> HashMap<String, Vec<String>> {
+        let mut aliases = HashMap::new();
+        let mut unknown = Vec::new();
         {
-            return cached;
-        }
-
-        let mut aliases = vec![canonical_remote.clone()];
-        if let Ok(response) = self.client.get(&canonical_remote).send().await {
-            if let Some(final_remote) = canonicalize_remote(response.url().as_str()) {
-                if !aliases.iter().any(|value| value == &final_remote) {
-                    aliases.push(final_remote);
+            let cache = self.remote_alias_cache.lock().await;
+            for remote in canonical_remotes.into_iter().collect::<BTreeSet<_>>() {
+                match cache.get(&remote) {
+                    Some(cached) => {
+                        aliases.insert(remote, cached.clone());
+                    }
+                    None => unknown.push(remote),
                 }
             }
         }
 
-        self.remote_alias_cache
-            .lock()
-            .await
-            .insert(canonical_remote, aliases.clone());
+        let lookups = run_concurrently(unknown, ALIAS_LOOKUP_CONCURRENCY, |remote| {
+            let request = self.client.head(&remote).timeout(ALIAS_LOOKUP_TIMEOUT);
+            async move {
+                let response = request.send().await.ok();
+                (remote, response.map(|response| (response.status(), response.url().to_string())))
+            }
+        })
+        .await;
+
+        let mut cache = self.remote_alias_cache.lock().await;
+        for (remote, response) in lookups {
+            let (names, is_definite) = interpret_alias_response(&remote, response);
+            if is_definite {
+                cache.insert(remote.clone(), names.clone());
+            }
+            aliases.insert(remote, names);
+        }
         aliases
     }
 
@@ -210,6 +227,23 @@ impl ManagerRegistryClient {
             .map(|name| slugify(&name))
             .filter(|name| !name.is_empty()))
     }
+}
+
+fn interpret_alias_response(
+    remote: &str,
+    response: Option<(reqwest::StatusCode, String)>,
+) -> (Vec<String>, bool) {
+    let mut names = vec![remote.to_string()];
+    let Some((status, final_url)) = response else {
+        return (names, false);
+    };
+    if let Some(final_remote) = canonicalize_remote(&final_url) {
+        if final_remote != remote {
+            names.push(final_remote);
+        }
+    }
+    let is_definite = status.is_success() || status == reqwest::StatusCode::NOT_FOUND;
+    (names, is_definite)
 }
 
 impl ManagerCustomNodeEntry {
@@ -399,6 +433,27 @@ fn parse_pyproject_name(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_response_follows_renames_and_retries_unclear_answers() {
+        use reqwest::StatusCode;
+        let old = "https://github.com/example/old";
+        let new = "https://github.com/example/new";
+        let interpret = |status, url: &str| {
+            interpret_alias_response(old, Some((status, url.to_string())))
+        };
+        assert_eq!(
+            interpret(StatusCode::OK, "https://github.com/Example/New"),
+            (vec![old.to_string(), new.to_string()], true)
+        );
+        assert_eq!(interpret(StatusCode::OK, old), (vec![old.to_string()], true));
+        assert_eq!(interpret(StatusCode::NOT_FOUND, old), (vec![old.to_string()], true));
+        assert_eq!(
+            interpret(StatusCode::TOO_MANY_REQUESTS, old),
+            (vec![old.to_string()], false)
+        );
+        assert_eq!(interpret_alias_response(old, None), (vec![old.to_string()], false));
+    }
 
     #[test]
     fn extracts_name_from_project_section() {

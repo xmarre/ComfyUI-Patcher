@@ -10,6 +10,13 @@ remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patc
 - Fetch the tracked base and all enabled PR overlays over one connection when a stack is updated or edited. Previously, the preflight check and the checkout each fetched every PR separately, with two requests per PR.
 - Build and verify the overlay stack once and check out that exact result, instead of merging every PR again after the preflight check. A pushed commit can no longer change the stack between the check and the checkout.
 - Update repositories without overlays with one fetch instead of two.
+- Find an existing copy of a custom node before installation by reading only the remote URL of each installed checkout, several at a time. Previously, every directory was fully inspected in sequence and the complete GitHub page of every installed node was downloaded. Renamed repositories are still recognized.
+- Load the custom node registry view with the same concurrent inspection.
+- Skip the Comfy Kitchen runtime check after a custom node or ComfyUI operation that has no dependencies to install.
+
+### Fixed
+
+- Do not remember a failed rename lookup for the rest of the session, which could hide an installed copy of a renamed repository.
 
 ## [0.1.33] - 2026-12-21
 

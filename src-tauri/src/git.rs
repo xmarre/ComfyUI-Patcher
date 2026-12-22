@@ -271,7 +271,7 @@ pub async fn inspect_repo(path: &Path) -> AppResult<RepoStatus> {
         .collect();
     let mut changed_files = tracked_changed_files.clone();
     changed_files.extend(untracked_files.iter().cloned());
-    let origin_url = run_git_allow_fail(path, &["remote", "get-url", "origin"]).await?;
+    let origin_url = origin_remote(path).await?;
     Ok(RepoStatus {
         head_sha,
         branch: branch_metadata.branch.clone(),
@@ -280,8 +280,15 @@ pub async fn inspect_repo(path: &Path) -> AppResult<RepoStatus> {
         changed_files,
         tracked_changed_files,
         untracked_files,
-        origin_url: origin_url.and_then(|value| canonicalize_remote(&value)),
+        origin_url,
     })
+}
+
+/// Reads only the canonical `origin` URL, without the cost of [`inspect_repo`].
+pub async fn origin_remote(path: &Path) -> AppResult<Option<String>> {
+    Ok(run_git_allow_fail(path, &["remote", "get-url", "origin"])
+        .await?
+        .and_then(|value| canonicalize_remote(&value)))
 }
 
 pub async fn rev_parse(path: &Path, rev: &str) -> AppResult<Option<String>> {
@@ -1789,6 +1796,52 @@ mod tests {
         };
         assert_eq!(rev_parse(local.path(), &prepared.head).await.unwrap(), Some(main));
         assert!(prepared.pull_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn installed_remotes_skip_plain_directories_and_checkouts_without_origin() {
+        let custom_nodes = TestRepo::new();
+        for (name, remote) in [
+            ("https", Some("https://github.com/Example/First.git")),
+            ("ssh", Some("git@github.com:example/second.git")),
+            ("no-origin", None),
+        ] {
+            custom_nodes.git(&["init", "-q", name]);
+            if let Some(remote) = remote {
+                custom_nodes.git(&["-C", name, "remote", "add", "origin", remote]);
+            }
+        }
+        std::fs::create_dir(custom_nodes.path().join("plain")).unwrap();
+        std::fs::write(custom_nodes.path().join("single_file.py"), "").unwrap();
+
+        let mut remotes = crate::installed_custom_node_remotes(custom_nodes.path())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(path, remote)| (path.file_name().unwrap().to_owned(), remote))
+            .collect::<Vec<_>>();
+        remotes.sort();
+        assert_eq!(
+            remotes,
+            [
+                ("https".into(), "https://github.com/example/first".to_string()),
+                ("ssh".into(), "https://github.com/example/second".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_checkout_is_not_reported_as_its_parent_repository() {
+        let parent = TestRepo::new();
+        parent.git(&["init", "-q"]);
+        std::fs::create_dir_all(parent.path().join("broken/.git")).unwrap();
+        parent.git(&["init", "-q", "valid"]);
+
+        let paths = vec![parent.path().join("broken"), parent.path().join("valid")];
+        let inspected = crate::inspect_git_repos(paths.clone()).await;
+        assert_eq!(inspected.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), paths);
+        assert!(matches!(inspected[0].1, Ok(None)));
+        assert!(matches!(inspected[1].1, Ok(Some(_))));
     }
 
     fn repo_with_retired_submodule() -> (TestRepo, TestRepo, TestRepo) {
