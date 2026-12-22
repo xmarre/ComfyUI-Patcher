@@ -15,29 +15,29 @@ mod util;
 use crate::deps::{execute_dependency_sync, plan_dependency_sync, protect_managed_kitchen_dependency_plan};
 use crate::errors::{AppError, AppResult};
 use crate::git::{
-    apply_stash, apply_stash_keep, canonicalize_remote, checkout_paths, clean_untracked_paths,
+    apply_stash, apply_stash_keep, canonicalize_remote, checkout_paths, checkout_stack, clean_untracked_paths,
     clone_repo, commits_between, diff_name_status, ensure_clean_or_apply_strategy, fetch_origin,
-    fetch_refspec, force_fetch_refspec, inspect_repo, is_git_repo, join_custom_node_path,
-    merge_abort, merge_no_ff, overlay_snapshot_matches_head, preview_sequential_merge,
+    fetch_origin_with_pull_requests, fetch_refspec, inspect_repo, is_git_repo,
+    join_custom_node_path, origin_remote, overlay_snapshot_matches_head, pull_request_head_ref,
     recover_overlay_snapshot_from_declared_base, ref_is_ancestor_of,
     remote_branches_pointing_at, reset_hard,
-    remove_retired_submodule_checkouts, rev_parse, run_git_allow_fail, submodule_update, switch_branch, switch_detached,
-    unmerged_paths, validate_custom_node_dir_name, RepoStatus, SequentialMergePreview,
+    remove_retired_submodule_checkouts, rev_parse, run_git_allow_fail,
+    submodule_update, switch_branch, switch_detached, synthesize_stack,
+    validate_custom_node_dir_name, FetchedPullRequest, RepoStatus,
+    StackStep, StackSynthesis,
 };
+use crate::github::GithubClient;
 use crate::models::*;
-use crate::stack::{overlay_dependency_index, validate_overlay_stack};
+use crate::stack::validate_overlay_stack;
 use crate::state::AppState;
-use crate::util::{detect_env_kind, infer_python};
+use crate::util::{detect_env_kind, infer_python, run_concurrently};
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
 const STACK_TRACKING_VERSION: u32 = 1;
 const STACK_BRANCH_NAME: &str = "patcher/stack";
-const RECONCILE_SCAN_CONCURRENCY: usize = 8;
+const REPO_SCAN_CONCURRENCY: usize = 8;
 
 fn emit_operation(
     app: &AppHandle,
@@ -325,6 +325,40 @@ async fn finish_dependency_sync_with_cleanup(
     }
 }
 
+/// Lists the directories under custom_nodes that contain a `.git` entry.
+fn custom_node_git_dirs(custom_nodes_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(custom_nodes_dir)? {
+        match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                if path.is_dir() && has_git_marker(&path) {
+                    paths.push(path);
+                }
+            }
+            Err(err) => eprintln!(
+                "failed to read an entry under {}: {err}",
+                custom_nodes_dir.to_string_lossy()
+            ),
+        }
+    }
+    Ok(paths)
+}
+
+/// Inspects several checkouts concurrently. The status is `None` for a path
+/// that is not the root of a Git repository.
+async fn inspect_git_repos(paths: Vec<PathBuf>) -> Vec<(PathBuf, AppResult<Option<RepoStatus>>)> {
+    run_concurrently(paths, REPO_SCAN_CONCURRENCY, |path| async move {
+        let status = if is_git_repo(&path).await {
+            inspect_repo(&path).await.map(Some)
+        } else {
+            Ok(None)
+        };
+        (path, status)
+    })
+    .await
+}
+
 async fn discover_repositories_for_installation(
     state: &AppState,
     installation: &Installation,
@@ -426,28 +460,10 @@ async fn discover_repositories_for_installation(
             candidates.push(path);
         }
 
-        let semaphore = Arc::new(Semaphore::new(RECONCILE_SCAN_CONCURRENCY));
-        let mut tasks = JoinSet::new();
-        for path in candidates {
-            let semaphore = semaphore.clone();
-            tasks.spawn(async move {
-                let _permit = semaphore.acquire_owned().await.map_err(|error| {
-                    AppError::Io(format!("reconcile scan semaphore closed: {error}"))
-                })?;
-                if !is_git_repo(&path).await {
-                    return Ok::<Option<(PathBuf, RepoStatus)>, AppError>(None);
-                }
-                let status = inspect_repo(&path).await?;
-                Ok(Some((path, status)))
-            });
-        }
-
         let mut inspected_repos = Vec::new();
-        while let Some(result) = tasks.join_next().await {
-            if let Some(discovered) = result
-                .map_err(|error| AppError::Io(format!("reconcile scan task failed: {error}")))??
-            {
-                inspected_repos.push(discovered);
+        for (path, status) in inspect_git_repos(candidates).await {
+            if let Some(status) = status? {
+                inspected_repos.push((path, status));
             }
         }
         inspected_repos.sort_by(|(left, _), (right, _)| left.cmp(right));
@@ -517,8 +533,11 @@ async fn discover_custom_node_repos_best_effort(
         return Ok(custom_node_repos);
     }
 
-    let entries = match std::fs::read_dir(&custom_nodes_dir) {
-        Ok(entries) => entries,
+    let paths = match custom_node_git_dirs(&custom_nodes_dir) {
+        Ok(paths) => paths
+            .into_iter()
+            .filter(|path| !ignored_paths.contains(path.to_string_lossy().as_ref()))
+            .collect(),
         Err(err) => {
             eprintln!(
                 "failed to scan custom_nodes directory {} during registry browsing: {}",
@@ -529,36 +548,17 @@ async fn discover_custom_node_repos_best_effort(
         }
     };
 
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                eprintln!(
-                    "failed to read an entry under {} during registry browsing: {}",
-                    custom_nodes_dir.to_string_lossy(),
-                    err
-                );
-                continue;
-            }
-        };
-        let path = entry.path();
+    for (path, status) in inspect_git_repos(paths).await {
         let path_string = path.to_string_lossy().to_string();
-        if ignored_paths.contains(&path_string)
-            || !path.is_dir()
-            || !has_git_marker(&path)
-            || !is_git_repo(&path).await
-        {
-            continue;
-        }
-
         let display_name = path
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("custom-node")
             .to_string();
 
-        let status = match inspect_repo(&path).await {
-            Ok(status) => status,
+        let status = match status {
+            Ok(Some(status)) => status,
+            Ok(None) => continue,
             Err(err) => {
                 eprintln!(
                     "skipping unreadable custom node repo {} during registry browsing: {}",
@@ -960,15 +960,9 @@ async fn ensure_preview_target_available(
     resolved: &ResolvedTarget,
 ) -> AppResult<String> {
     match resolved.target_kind {
-        TargetKind::Pr => {
-            let pr_number = resolved
-                .pr_number
-                .ok_or_else(|| AppError::Github("missing PR number".to_string()))?;
-            let local_ref = preview_ref_name("pr", &pr_number.to_string());
-            let refspec = format!("pull/{pr_number}/head:{local_ref}");
-            force_fetch_refspec(path, "origin", &refspec).await?;
-            Ok(local_ref)
-        }
+        TargetKind::Pr => Err(AppError::Conflict(
+            "a pull request cannot be used as a tracked base".to_string(),
+        )),
         TargetKind::Branch | TargetKind::DefaultBranch | TargetKind::NamedRef => {
             fetch_origin(path).await?;
             Ok(format!("origin/{}", resolved.checkout_ref))
@@ -1026,75 +1020,9 @@ fn repo_relative_paths_collide(left: &str, right: &str) -> bool {
         || right.strip_prefix(&(left + "/")).is_some()
 }
 
-async fn incoming_write_paths_for_tracked_state(
-    state: &AppState,
-    installation: &Installation,
-    repo: &ManagedRepo,
-    tracked_state: &TrackedRepoState,
-    current_head: &str,
-) -> AppResult<HashSet<String>> {
-    let path = Path::new(&repo.local_path);
-    let base_resolved =
-        resolve_existing_base_target(state, installation, repo, tracked_state).await?;
-    let base_ref = ensure_preview_target_available(path, &base_resolved).await?;
-    let mut write_paths = HashSet::new();
-
-    for file_change in diff_name_status(path, current_head, &base_ref).await? {
-        if file_change_writes_path(&file_change.status) {
-            write_paths.insert(normalize_repo_relative_path(&file_change.path));
-        }
-    }
-
-    validate_overlay_stack(tracked_state)?;
-    for (index, overlay) in tracked_state
-        .overlays
-        .iter()
-        .enumerate()
-        .filter(|(_, overlay)| overlay.enabled)
-    {
-        let overlay_resolved = resolve_stored_overlay_target(overlay);
-
-        if !matches!(overlay_resolved.target_kind, TargetKind::Pr) {
-            return Err(AppError::Conflict(format!(
-                "overlay '{}' no longer resolves to a pull request",
-                overlay.source_input
-            )));
-        }
-
-        ensure_remote_matches(repo.canonical_remote.as_deref(), &overlay_resolved)?;
-
-        let overlay_ref = ensure_preview_target_available(path, &overlay_resolved).await?;
-        // For a merged child PR, its old parent branch can be behind main.
-        // Check integration against the selected stack base before asking for
-        // the historical PR delta or treating untracked paths as collisions.
-        if ref_is_ancestor_of(path, &overlay_ref, &base_ref).await? {
-            continue;
-        }
-        refresh_stale_overlay_snapshot(state, path, overlay, &overlay_ref, &base_ref).await?;
-
-        let declared_base_ref = match overlay_dependency_index(tracked_state, index)? {
-            Some(parent_index) => {
-                let parent = &tracked_state.overlays[parent_index];
-                let parent_resolved = resolve_stored_overlay_target(parent);
-                ensure_preview_target_available(path, &parent_resolved).await?
-            }
-            None => base_ref.clone(),
-        };
-        for file_change in diff_name_status(path, &declared_base_ref, &overlay_ref).await? {
-            if file_change_writes_path(&file_change.status) {
-                write_paths.insert(normalize_repo_relative_path(&file_change.path));
-            }
-        }
-    }
-
-    Ok(write_paths)
-}
-
-async fn preflight_abort_strategy_for_tracked_state(
-    state: &AppState,
-    installation: &Installation,
-    repo: &ManagedRepo,
-    tracked_state: &TrackedRepoState,
+async fn preflight_abort_strategy(
+    path: &Path,
+    incoming_head: &str,
     status: &crate::git::RepoStatus,
 ) -> AppResult<()> {
     if !status.is_dirty {
@@ -1116,14 +1044,12 @@ async fn preflight_abort_strategy_for_tracked_state(
         .head_sha
         .as_deref()
         .ok_or_else(|| AppError::Git("repository has no HEAD".to_string()))?;
-    let incoming_write_paths = incoming_write_paths_for_tracked_state(
-        state,
-        installation,
-        repo,
-        tracked_state,
-        current_head,
-    )
-    .await?;
+    let incoming_write_paths = diff_name_status(path, current_head, incoming_head)
+        .await?
+        .into_iter()
+        .filter(|file_change| file_change_writes_path(&file_change.status))
+        .map(|file_change| file_change.path)
+        .collect::<Vec<_>>();
 
     let mut colliding_paths = status
         .untracked_files
@@ -1191,7 +1117,7 @@ fn sequential_stack_conflict_message(conflict: &SequentialStackConflict) -> Stri
 
 
 async fn refresh_stale_overlay_snapshot(
-    state: &AppState,
+    github: &GithubClient,
     path: &Path,
     overlay: &TrackedPrOverlay,
     incoming_head: &str,
@@ -1206,8 +1132,7 @@ async fn refresh_stale_overlay_snapshot(
         // A stored branch name can become obsolete when a PR is retargeted.
         // Verify current GitHub metadata before reconstructing from a remote
         // branch: the wrong branch can include unrelated upstream changes.
-        let fresh = state
-            .github
+        let fresh = github
             .resolve_target(&overlay.source_input, Some(&overlay.pr_base_repo_url), Some(path))
             .await
             .map_err(|error| AppError::Conflict(format!(
@@ -1240,51 +1165,125 @@ async fn refresh_stale_overlay_snapshot(
     .await
 }
 
-async fn probe_sequential_stack_conflicts(
-    state: &AppState,
-    installation: &Installation,
+/// The fetched and verified result of applying a tracked state.
+#[derive(Debug)]
+struct PreparedStack {
+    base: ResolvedTarget,
+    /// Revision to check out. With overlays this is the synthesized stack.
+    head: String,
+    pull_requests: Vec<FetchedPullRequest>,
+}
+
+#[derive(Debug)]
+enum StackPreparation {
+    Ready(PreparedStack),
+    Conflict(SequentialStackConflict),
+}
+
+/// Fetches everything a tracked state needs once and builds the complete stack
+/// without changing the checkout. Applying the result needs no further fetch or
+/// merge, so the applied revisions are the verified revisions.
+async fn prepare_tracked_stack(
+    github: &GithubClient,
     repo: &ManagedRepo,
     tracked_state: &TrackedRepoState,
+    base: ResolvedTarget,
     progress: &(dyn Fn(String) + Send + Sync),
-) -> AppResult<Option<SequentialStackConflict>> {
+) -> AppResult<StackPreparation> {
     validate_overlay_stack(tracked_state)?;
+    if !tracked_state.overlays.is_empty() && !branch_like_target_kind(&base.target_kind) {
+        return Err(AppError::Conflict(
+            "PR overlay stacks require a branch-like base target".to_string(),
+        ));
+    }
     let path = Path::new(&repo.local_path);
-    progress(format!(
-        "resolving tracked target {}",
-        tracked_state.base.source_input
-    ));
-    let base_resolved =
-        resolve_existing_base_target(state, installation, repo, tracked_state).await?;
-    progress(format!("fetching {}", base_resolved.summary_label));
-    let mut accumulated_head = ensure_preview_target_available(path, &base_resolved).await?;
-    let mut prior_prs = Vec::new();
-
-    for overlay in tracked_state
+    let overlays = tracked_state
         .overlays
         .iter()
         .filter(|overlay| overlay.enabled)
-    {
-        progress(format!("fetching and checking PR #{}", overlay.pr_number));
-        let overlay_resolved = resolve_stored_overlay_target(overlay);
-        let incoming_head = ensure_preview_target_available(path, &overlay_resolved).await?;
-        refresh_stale_overlay_snapshot(state, path, overlay, &incoming_head, &accumulated_head)
+        .collect::<Vec<_>>();
+    if overlays.is_empty() {
+        progress(format!("fetching {}", base.summary_label));
+        let head = ensure_preview_target_available(path, &base).await?;
+        return Ok(StackPreparation::Ready(PreparedStack {
+            base,
+            head,
+            pull_requests: Vec::new(),
+        }));
+    }
+
+    for overlay in &overlays {
+        ensure_remote_matches(
+            repo.canonical_remote.as_deref(),
+            &resolve_stored_overlay_target(overlay),
+        )?;
+    }
+    let pr_numbers = overlays
+        .iter()
+        .map(|overlay| overlay.pr_number)
+        .collect::<Vec<_>>();
+    progress(format!(
+        "fetching {} and {}",
+        base.summary_label,
+        pr_list_label(&pr_numbers)
+    ));
+    let pull_requests = fetch_origin_with_pull_requests(path, &pr_numbers).await?;
+    let base_ref = format!("origin/{}", base.checkout_ref);
+    let base_sha = rev_parse(path, &base_ref)
+        .await?
+        .ok_or_else(|| AppError::Git(format!("cannot resolve fetched base {base_ref}")))?;
+    for (overlay, pull_request) in overlays.iter().zip(&pull_requests) {
+        if !pull_request.has_base_snapshot {
+            progress(format!(
+                "recovering the base revision of PR #{}",
+                overlay.pr_number
+            ));
+            refresh_stale_overlay_snapshot(
+                github,
+                path,
+                overlay,
+                &pull_request_head_ref(overlay.pr_number),
+                &base_sha,
+            )
             .await?;
-        match preview_sequential_merge(path, &accumulated_head, &incoming_head).await? {
-            SequentialMergePreview::Clean { synthetic_commit } => {
-                accumulated_head = synthetic_commit;
-                prior_prs.push(overlay.pr_number);
-            }
-            SequentialMergePreview::Conflicts { files } => {
-                return Ok(Some(SequentialStackConflict {
-                    pr_number: overlay.pr_number,
-                    prior_prs,
-                    files,
-                }));
-            }
         }
     }
 
-    Ok(None)
+    let steps = pr_numbers
+        .iter()
+        .map(|number| StackStep {
+            head_ref: pull_request_head_ref(*number),
+            message: format!("patcher stack: merge PR #{number}"),
+        })
+        .collect::<Vec<_>>();
+    let on_step = |index: usize| progress(format!("checking PR #{}", pr_numbers[index]));
+    match synthesize_stack(path, &base_sha, &steps, &on_step).await? {
+        StackSynthesis::Clean { commit } => Ok(StackPreparation::Ready(PreparedStack {
+            base,
+            head: commit,
+            pull_requests,
+        })),
+        StackSynthesis::Conflicts {
+            overlay_index,
+            files,
+        } => Ok(StackPreparation::Conflict(SequentialStackConflict {
+            pr_number: pr_numbers[overlay_index],
+            prior_prs: pr_numbers[..overlay_index].to_vec(),
+            files,
+        })),
+    }
+}
+
+fn pr_list_label(pr_numbers: &[u64]) -> String {
+    format!(
+        "PR{} {}",
+        if pr_numbers.len() == 1 { "" } else { "s" },
+        pr_numbers
+            .iter()
+            .map(|number| format!("#{number}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 async fn preview_tracked_state_application(
@@ -1386,12 +1385,12 @@ async fn preview_tracked_state_application(
 
     let mut conflict_files = Vec::new();
     if !enabled_overlays.is_empty() {
-        match probe_sequential_stack_conflicts(state, installation, repo, tracked_state, &|_| {}).await {
-            Ok(Some(conflict)) => {
+        match prepare_tracked_stack(&state.github, repo, tracked_state, base_resolved, &|_| {}).await {
+            Ok(StackPreparation::Conflict(conflict)) => {
                 conflict_files.extend(conflict.files.clone());
                 warnings.push(sequential_stack_conflict_message(&conflict));
             }
-            Ok(None) => {
+            Ok(StackPreparation::Ready(_)) => {
                 if enabled_overlays.len() > 1 {
                     warnings.push(
                         "Sequential conflict probing synthesized the same overlay order used by materialization and found no merge conflicts."
@@ -1546,28 +1545,14 @@ async fn infer_overlay_base_ref(repo: &ManagedRepo) -> Option<String> {
 
 const SAME_REPO_GIT_ATTEMPTS: usize = 3;
 
-async fn fetch_origin_with_retry(path: &Path) -> AppResult<()> {
+async fn fetch_origin_with_pull_requests_and_retry(
+    path: &Path,
+    pr_numbers: &[u64],
+) -> AppResult<Vec<FetchedPullRequest>> {
     let mut last_error = None;
     for attempt in 1..=SAME_REPO_GIT_ATTEMPTS {
-        match fetch_origin(path).await {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last_error = Some(error);
-                if attempt < SAME_REPO_GIT_ATTEMPTS {
-                    tokio::time::sleep(std::time::Duration::from_millis(250 * attempt as u64))
-                        .await;
-                }
-            }
-        }
-    }
-    Err(last_error.expect("same-repo git retry loop must capture an error"))
-}
-
-async fn force_fetch_refspec_with_retry(path: &Path, remote: &str, refspec: &str) -> AppResult<()> {
-    let mut last_error = None;
-    for attempt in 1..=SAME_REPO_GIT_ATTEMPTS {
-        match force_fetch_refspec(path, remote, refspec).await {
-            Ok(()) => return Ok(()),
+        match fetch_origin_with_pull_requests(path, pr_numbers).await {
+            Ok(pull_requests) => return Ok(pull_requests),
             Err(error) => {
                 last_error = Some(error);
                 if attempt < SAME_REPO_GIT_ATTEMPTS {
@@ -1620,9 +1605,7 @@ async fn try_resolve_same_repo_pr_without_github_api(
         // For a non-empty stack we must distinguish a PR based on the tracked
         // repo branch from one based on an earlier PR branch. The pull head and
         // test-merge refs provide the required commit topology without requiring
-        // GitHub REST metadata. Refresh only the refs needed for that topology;
-        // a broad origin fetch is best-effort branch-name enrichment and must not
-        // make otherwise resolvable same-repo PRs depend on a second network path.
+        // GitHub REST metadata. One fetch provides both refs and all branch tips.
         let Some(tracked_state) = repo.tracked_state.as_ref() else {
             return Ok(None);
         };
@@ -1630,42 +1613,18 @@ async fn try_resolve_same_repo_pr_without_github_api(
             return Ok(None);
         }
 
-        let tracked_base_refspec = format!(
-            "refs/heads/{0}:refs/remotes/origin/{0}",
-            tracked_state.base.checkout_ref
-        );
-        let _ = force_fetch_refspec_with_retry(path, "origin", &tracked_base_refspec).await;
-
-        let head_refspec = format!("pull/{pr_number}/head:{overlay_ref}");
-        force_fetch_refspec_with_retry(path, "origin", &head_refspec)
+        let pull_request = fetch_origin_with_pull_requests_and_retry(path, &[pr_number])
             .await
             .map_err(|error| {
                 AppError::Git(format!(
-                    "same-repo PR #{pr_number} head fetch failed after retries: {error}"
+                    "same-repo PR #{pr_number} fetch failed after retries: {error}"
                 ))
-            })?;
-        let Some(head_sha) = rev_parse(path, &overlay_ref).await? else {
+            })?
+            .remove(0);
+        let head_sha = pull_request.head_sha;
+        let Some(merge_base_sha) = pull_request.test_merge_base_sha else {
             return Ok(None);
         };
-
-        let merge_ref = preview_ref_name("pr-merge", &pr_number.to_string());
-        let merge_refspec = format!("pull/{pr_number}/merge:{merge_ref}");
-        force_fetch_refspec_with_retry(path, "origin", &merge_refspec)
-            .await
-            .map_err(|error| {
-                AppError::Git(format!(
-                    "same-repo PR #{pr_number} merge-ref fetch failed after retries: {error}"
-                ))
-            })?;
-        let Some(merge_base_sha) = rev_parse(path, &format!("{merge_ref}^1")).await? else {
-            return Ok(None);
-        };
-        let Some(merge_head_sha) = rev_parse(path, &format!("{merge_ref}^2")).await? else {
-            return Ok(None);
-        };
-        if merge_head_sha != head_sha {
-            return Ok(None);
-        }
 
         let tracked_base_remote_ref = format!("origin/{}", tracked_state.base.checkout_ref);
         let local_base_ref = if rev_parse(path, &tracked_base_remote_ref).await?.as_deref()
@@ -1696,7 +1655,6 @@ async fn try_resolve_same_repo_pr_without_github_api(
             if overlay_sha_candidates.len() == 1 {
                 overlay_sha_candidates[0].clone()
             } else {
-                let _ = fetch_origin_with_retry(path).await;
                 let candidates =
                     remote_branches_pointing_at(path, "origin", &merge_base_sha).await?;
                 let known_overlay_candidates = tracked_state
@@ -1723,7 +1681,6 @@ async fn try_resolve_same_repo_pr_without_github_api(
         // provider for a later child, but it is not required to add an
         // independent/base-targeting PR. Keep it best-effort and fail closed
         // later if a child actually needs unavailable identity metadata.
-        let _ = fetch_origin_with_retry(path).await;
         let head_candidates = remote_branches_pointing_at(path, "origin", &head_sha).await?;
         let local_head_ref = (head_candidates.len() == 1).then(|| head_candidates[0].clone());
         return Ok(Some(ResolvedTarget {
@@ -2204,38 +2161,51 @@ async fn hydrate_overlay_dependency_metadata(
         .canonical_remote
         .as_deref()
         .and_then(canonicalize_remote);
-    let _ = fetch_origin_with_retry(path).await;
+    let needs_hydration = |overlay: &TrackedPrOverlay| {
+        (overlay.enabled || !enabled_only)
+            && (overlay.pr_head_ref.is_none() || overlay.pr_head_repo_url.is_none())
+    };
+    let pr_numbers = tracked_state
+        .overlays
+        .iter()
+        .filter(|overlay| needs_hydration(overlay))
+        .map(|overlay| overlay.pr_number)
+        .collect::<Vec<_>>();
+    if pr_numbers.is_empty() {
+        return Ok(());
+    }
+    let (fetched_heads, local_error) =
+        match fetch_origin_with_pull_requests_and_retry(path, &pr_numbers).await {
+            Ok(pull_requests) => (
+                pull_requests
+                    .into_iter()
+                    .map(|pull_request| (pull_request.number, pull_request.head_sha))
+                    .collect::<HashMap<_, _>>(),
+                None,
+            ),
+            Err(error) => (HashMap::new(), Some(error)),
+        };
 
     for (position, overlay) in tracked_state.overlays.iter_mut().enumerate() {
-        if (enabled_only && !overlay.enabled)
-            || (overlay.pr_head_ref.is_some() && overlay.pr_head_repo_url.is_some())
-        {
+        if !needs_hydration(overlay) {
             continue;
         }
 
-        let overlay_ref = format!("patcher/pr-{}", overlay.pr_number);
-        let refspec = format!("pull/{}/head:{overlay_ref}", overlay.pr_number);
-        let mut local_error = None;
-        match force_fetch_refspec_with_retry(path, "origin", &refspec).await {
-            Ok(()) => {
-                if let Some(head_sha) = rev_parse(path, &overlay_ref).await? {
-                    let candidates = remote_branches_pointing_at(path, "origin", &head_sha).await?;
-                    if candidates.len() == 1 {
-                        if let Some(head_repo_url) = canonical_remote.clone() {
-                            overlay.pr_head_ref = Some(candidates[0].clone());
-                            overlay.pr_head_repo_url = Some(head_repo_url);
-                            overlay.resolved_sha = Some(head_sha.clone());
-                            overlay.summary_label = format!(
-                                "PR #{} @ {}",
-                                overlay.pr_number,
-                                head_sha.chars().take(7).collect::<String>()
-                            );
-                            continue;
-                        }
-                    }
+        if let Some(head_sha) = fetched_heads.get(&overlay.pr_number) {
+            let candidates = remote_branches_pointing_at(path, "origin", head_sha).await?;
+            if candidates.len() == 1 {
+                if let Some(head_repo_url) = canonical_remote.clone() {
+                    overlay.pr_head_ref = Some(candidates[0].clone());
+                    overlay.pr_head_repo_url = Some(head_repo_url);
+                    overlay.resolved_sha = Some(head_sha.clone());
+                    overlay.summary_label = format!(
+                        "PR #{} @ {}",
+                        overlay.pr_number,
+                        head_sha.chars().take(7).collect::<String>()
+                    );
+                    continue;
                 }
             }
-            Err(error) => local_error = Some(error),
         }
 
         let previous_status = overlay
@@ -2258,7 +2228,7 @@ async fn hydrate_overlay_dependency_metadata(
         {
             Ok(resolved) => resolved,
             Err(api_error) => {
-                if let Some(local_error) = local_error {
+                if let Some(local_error) = &local_error {
                     return Err(AppError::Github(format!(
                         "could not hydrate stored PR #{} via local git ({local_error}) or GitHub API ({api_error})",
                         overlay.pr_number
@@ -2285,209 +2255,89 @@ async fn hydrate_overlay_dependency_metadata(
     Ok(())
 }
 
+/// Checks out a prepared stack and returns the state to record for it.
 async fn materialize_tracked_state(
     state: &AppState,
     app: &AppHandle,
     operation_id: &str,
-    installation: &Installation,
     repo: &ManagedRepo,
     tracked_state: &TrackedRepoState,
-) -> Result<TrackedRepoState, (TrackedRepoState, AppError)> {
+    prepared: &PreparedStack,
+) -> AppResult<TrackedRepoState> {
     let path = Path::new(&repo.local_path);
     let mut next_state = tracked_state.clone();
     next_state.version = STACK_TRACKING_VERSION;
     normalize_overlay_positions(&mut next_state);
-    for overlay in &mut next_state.overlays {
-        overlay.last_error = None;
-        overlay.last_apply_status = Some(if overlay.enabled {
-            OverlayApplyStatus::Pending
-        } else {
-            OverlayApplyStatus::Disabled
-        });
-    }
-
-    let base_resolved =
-        match resolve_existing_base_target(state, installation, repo, &next_state).await {
-            Ok(resolved) => resolved,
-            Err(err) => return Err((next_state, err)),
-        };
-    next_state.base = match make_tracked_base_target(&base_resolved) {
-        Ok(base) => base,
-        Err(err) => return Err((next_state, err)),
-    };
+    next_state.base = make_tracked_base_target(&prepared.base)?;
 
     if next_state.overlays.is_empty() {
         next_state.materialized_branch = None;
-        if let Err(err) =
-            apply_resolved_target(state, app, operation_id, repo, &base_resolved).await
-        {
-            return Err((next_state, err));
-        }
+        apply_resolved_target(state, app, operation_id, repo, &prepared.base).await?;
         return Ok(next_state);
     }
 
-    if !branch_like_target_kind(&base_resolved.target_kind) {
-        return Err((
-            next_state,
-            AppError::Conflict("PR overlay stacks require a branch-like base target".to_string()),
-        ));
-    }
-    if let Err(err) = validate_overlay_stack(&next_state) {
-        return Err((next_state, err));
-    }
-
-    log_operation(
-        state,
-        app,
-        operation_id,
-        "fetch",
-        "info",
-        format!("materializing stack from {}", next_state.base.summary_label),
-    );
-    if let Err(err) = fetch_origin(path).await {
-        return Err((next_state, err));
-    }
-    let remote_ref = format!("origin/{}", base_resolved.checkout_ref);
+    let pr_numbers = prepared
+        .pull_requests
+        .iter()
+        .map(|pull_request| pull_request.number)
+        .collect::<Vec<_>>();
     log_operation(
         state,
         app,
         operation_id,
         "checkout",
         "info",
-        format!("resetting {} from {}", STACK_BRANCH_NAME, remote_ref),
+        if pr_numbers.is_empty() {
+            format!(
+                "switching {STACK_BRANCH_NAME} to {}",
+                next_state.base.summary_label
+            )
+        } else {
+            format!(
+                "switching {STACK_BRANCH_NAME} to {} with {}",
+                next_state.base.summary_label,
+                pr_list_label(&pr_numbers)
+            )
+        },
     );
-    if let Err(err) = switch_branch(path, STACK_BRANCH_NAME, Some(&remote_ref)).await {
-        return Err((next_state, err));
-    }
-    if let Err(err) = reset_hard(path, &remote_ref).await {
-        return Err((next_state, err));
-    }
+    checkout_stack(
+        path,
+        STACK_BRANCH_NAME,
+        &prepared.head,
+        &format!("origin/{}", prepared.base.checkout_ref),
+        &pr_numbers,
+    )
+    .await?;
     next_state.materialized_branch = Some(STACK_BRANCH_NAME.to_string());
 
-    for (position, overlay) in next_state.overlays.iter_mut().enumerate() {
-        overlay.position = position;
+    for overlay in &mut next_state.overlays {
+        let position = overlay.position;
         if !overlay.enabled {
             overlay.last_apply_status = Some(OverlayApplyStatus::Disabled);
             overlay.last_error = None;
             continue;
         }
-
-        let overlay_resolved = resolve_stored_overlay_target(overlay);
-
-        if !matches!(overlay_resolved.target_kind, TargetKind::Pr) {
-            let err = AppError::Conflict(format!(
-                "overlay '{}' no longer resolves to a pull request",
-                overlay.source_input
-            ));
-            overlay.last_apply_status = Some(OverlayApplyStatus::Error);
-            overlay.last_error = Some(err.to_string());
-            return Err((next_state, err));
-        }
-
-        if let Err(err) = ensure_remote_matches(repo.canonical_remote.as_deref(), &overlay_resolved)
-        {
-            overlay.last_apply_status = Some(OverlayApplyStatus::Error);
-            overlay.last_error = Some(err.to_string());
-            return Err((next_state, err));
-        }
-
-        if let Err(err) = update_overlay_from_resolved(
-            overlay,
-            &overlay_resolved,
-            position,
-            OverlayApplyStatus::Pending,
-            None,
-        ) {
-            overlay.last_apply_status = Some(OverlayApplyStatus::Error);
-            overlay.last_error = Some(err.to_string());
-            return Err((next_state, err));
-        }
-
-        let pr_number = overlay.pr_number;
-        let overlay_ref = format!("patcher/pr-{pr_number}");
-        let refspec = format!("pull/{pr_number}/head:{overlay_ref}");
-        log_operation(
-            state,
-            app,
-            operation_id,
-            "fetch",
-            "info",
-            format!("fetching PR #{pr_number}"),
-        );
-        if let Err(err) = force_fetch_refspec(path, "origin", &refspec).await {
-            overlay.last_apply_status = Some(OverlayApplyStatus::Error);
-            overlay.last_error = Some(err.to_string());
-            return Err((next_state, err));
-        }
-        if let Err(err) = refresh_stale_overlay_snapshot(state, path, overlay, &overlay_ref, "HEAD").await {
-            overlay.last_apply_status = Some(OverlayApplyStatus::Conflict);
-            overlay.last_error = Some(err.to_string());
-            return Err((next_state, err));
-        }
-        let current_head_sha = match rev_parse(path, &overlay_ref).await {
-            Ok(Some(sha)) => sha,
-            Ok(None) => {
-                let err = AppError::Conflict(format!("PR #{pr_number} head disappeared after fetch"));
-                overlay.last_apply_status = Some(OverlayApplyStatus::Error);
-                overlay.last_error = Some(err.to_string());
-                return Err((next_state, err));
-            }
-            Err(err) => return Err((next_state, err)),
-        };
-        overlay.resolved_sha = Some(current_head_sha.clone());
-        overlay.summary_label = format!("PR #{pr_number} @ {}", &current_head_sha[..7]);
-        log_operation(
-            state,
-            app,
-            operation_id,
-            "checkout",
-            "info",
-            format!("merging PR #{pr_number} into {}", STACK_BRANCH_NAME),
-        );
-        if let Err(err) = merge_no_ff(
-            path,
-            &overlay_ref,
-            &format!("patcher stack: merge PR #{pr_number}"),
-        )
-        .await
-        {
-            let conflict_files = unmerged_paths(path).await.unwrap_or_default();
-            let primary_error = if conflict_files.is_empty() {
-                err
-            } else {
+        let head_sha = prepared
+            .pull_requests
+            .iter()
+            .find(|pull_request| pull_request.number == overlay.pr_number)
+            .map(|pull_request| pull_request.head_sha.clone())
+            .ok_or_else(|| {
                 AppError::Conflict(format!(
-                    "PR #{pr_number} produced merge conflicts during stack materialization in: {}",
-                    conflict_files.join(", ")
+                    "PR #{} is not part of the prepared stack",
+                    overlay.pr_number
                 ))
-            };
-            let merge_in_progress = match run_git_allow_fail(
-                path,
-                &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-            )
-            .await
-            {
-                Ok(result) => result.is_some(),
-                Err(probe_err) => {
-                    let merge_error = restore_checkpoint_error(primary_error, probe_err);
-                    overlay.last_apply_status = Some(OverlayApplyStatus::Conflict);
-                    overlay.last_error = Some(merge_error.to_string());
-                    return Err((next_state, merge_error));
-                }
-            };
-            let merge_error = if merge_in_progress {
-                match merge_abort(path).await {
-                    Ok(()) => primary_error,
-                    Err(abort_err) => restore_checkpoint_error(primary_error, abort_err),
-                }
-            } else {
-                primary_error
-            };
-            overlay.last_apply_status = Some(OverlayApplyStatus::Conflict);
-            overlay.last_error = Some(merge_error.to_string());
-            return Err((next_state, merge_error));
-        }
-        overlay.last_apply_status = Some(OverlayApplyStatus::Applied);
-        overlay.last_error = None;
+            })?;
+        let mut resolved = resolve_stored_overlay_target(overlay);
+        resolved.summary_label = format!("PR #{} @ {}", overlay.pr_number, &head_sha[..7]);
+        resolved.resolved_sha = Some(head_sha);
+        update_overlay_from_resolved(
+            overlay,
+            &resolved,
+            position,
+            OverlayApplyStatus::Applied,
+            None,
+        )?;
     }
 
     log_operation(
@@ -2543,19 +2393,20 @@ async fn apply_repo_tracking_state_with_override_mode(
     validate_overlay_stack(tracked_state)?;
     let log_preflight =
         |message: String| log_operation(state, app, operation_id, "preflight", "info", message);
-    if let Some(conflict) = probe_sequential_stack_conflicts(
-        state,
-        installation,
-        repo,
-        tracked_state,
-        &log_preflight,
-    )
-    .await?
-    {
-        return Err(AppError::Conflict(sequential_stack_conflict_message(
-            &conflict,
-        )));
-    }
+    log_preflight(format!(
+        "resolving tracked target {}",
+        tracked_state.base.source_input
+    ));
+    let base = resolve_existing_base_target(state, installation, repo, tracked_state).await?;
+    let prepared =
+        match prepare_tracked_stack(&state.github, repo, tracked_state, base, &log_preflight).await? {
+            StackPreparation::Ready(prepared) => prepared,
+            StackPreparation::Conflict(conflict) => {
+                return Err(AppError::Conflict(sequential_stack_conflict_message(
+                    &conflict,
+                )));
+            }
+        };
     let previous_kitchen_runtime = if repo.kind == RepoKind::Kitchen {
         log_preflight("inspecting the installed Comfy Kitchen runtime".to_string());
         match kitchen::probe_kitchen_runtime(installation).await {
@@ -2582,7 +2433,7 @@ async fn apply_repo_tracking_state_with_override_mode(
         state,
         installation,
         repo,
-        Some(tracked_state),
+        Some(&prepared.head),
         operation_id,
         dirty_repo_strategy,
     )
@@ -2598,16 +2449,9 @@ async fn apply_repo_tracking_state_with_override_mode(
 
     let path = Path::new(&repo.local_path);
     let result = async {
-        let final_state = materialize_tracked_state(
-            state,
-            app,
-            operation_id,
-            installation,
-            repo,
-            tracked_state,
-        )
-        .await
-        .map_err(|(_, err)| err)?;
+        let final_state =
+            materialize_tracked_state(state, app, operation_id, repo, tracked_state, &prepared)
+                .await?;
 
         if repo.kind == RepoKind::Kitchen {
             materialize_kitchen_override(
@@ -2886,82 +2730,101 @@ fn stack_operation_summary(action: &str, repo: &ManagedRepo) -> String {
     format!("{action} for {}", repo.display_name)
 }
 
+/// Reads the `origin` remote of every installed custom node checkout.
+async fn installed_custom_node_remotes(
+    custom_nodes_dir: &Path,
+) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let paths = custom_node_git_dirs(custom_nodes_dir)?;
+    let remotes = run_concurrently(paths, REPO_SCAN_CONCURRENCY, |path| async move {
+        let remote = origin_remote(&path).await;
+        (path, remote)
+    })
+    .await;
+    Ok(remotes
+        .into_iter()
+        .filter_map(|(path, remote)| match remote {
+            Ok(remote) => Some((path, remote?)),
+            Err(err) => {
+                eprintln!(
+                    "skipping unreadable custom node repo {} during custom node remote-match probe: {err}",
+                    path.to_string_lossy()
+                );
+                None
+            }
+        })
+        .collect())
+}
+
 async fn find_existing_custom_node_repo_by_remote(
     state: &AppState,
     installation: &Installation,
     resolved: &ResolvedTarget,
 ) -> AppResult<Option<ManagedRepo>> {
     let target_remote = canonical_target_remote(resolved)?;
-    let mut matches: Vec<ManagedRepo> = Vec::new();
-
     let custom_nodes_dir = PathBuf::from(&installation.custom_nodes_dir);
-    if custom_nodes_dir.exists() {
-        let entries = match std::fs::read_dir(&custom_nodes_dir) {
-            Ok(entries) => entries,
+    if !custom_nodes_dir.exists() {
+        return Ok(None);
+    }
+    let installed = match installed_custom_node_remotes(&custom_nodes_dir).await {
+        Ok(installed) => installed,
+        Err(err) => {
+            eprintln!(
+                "failed to scan custom_nodes directory {} during custom node remote-match probe: {}",
+                custom_nodes_dir.to_string_lossy(),
+                err
+            );
+            return Ok(None);
+        }
+    };
+    let remote_aliases = state
+        .manager_registry
+        .remote_aliases(
+            installed
+                .iter()
+                .map(|(_, remote)| remote.clone())
+                .filter(|remote| *remote != target_remote),
+        )
+        .await;
+    let candidates = installed
+        .into_iter()
+        .filter(|(_, remote)| {
+            *remote == target_remote
+                || remote_aliases
+                    .get(remote)
+                    .is_some_and(|aliases| aliases.contains(&target_remote))
+        })
+        .map(|(path, _)| path)
+        .collect();
+
+    let mut matches: Vec<ManagedRepo> = Vec::new();
+    for (path, status) in inspect_git_repos(candidates).await {
+        let status = match status {
+            Ok(Some(status)) => status,
+            Ok(None) => continue,
             Err(err) => {
                 eprintln!(
-                    "failed to scan custom_nodes directory {} during custom node remote-match probe: {}",
-                    custom_nodes_dir.to_string_lossy(),
+                    "skipping unreadable custom node repo {} during custom node remote-match probe: {}",
+                    path.to_string_lossy(),
                     err
                 );
-                return Ok(None);
+                continue;
             }
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    eprintln!(
-                        "failed to read an entry under {} during custom node remote-match probe: {}",
-                        custom_nodes_dir.to_string_lossy(),
-                        err
-                    );
-                    continue;
-                }
-            };
-            let path = entry.path();
-            if !path.is_dir() || !is_git_repo(&path).await {
-                continue;
-            }
-            let status = match inspect_repo(&path).await {
-                Ok(status) => status,
-                Err(err) => {
-                    eprintln!(
-                        "skipping unreadable custom node repo {} during custom node remote-match probe: {}",
-                        path.to_string_lossy(),
-                        err
-                    );
-                    continue;
-                }
-            };
-            let Some(live_remote) = status.origin_url.as_deref().and_then(canonicalize_remote)
-            else {
-                continue;
-            };
-            let remote_aliases = if live_remote == target_remote {
-                vec![live_remote.clone()]
-            } else {
-                state.manager_registry.remote_aliases(&live_remote).await
-            };
-            if !remote_aliases.iter().any(|value| value == &target_remote) {
-                continue;
-            }
-            let repo = state.db.upsert_repo(
-                &installation.id,
-                RepoKind::CustomNode,
-                path.file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("custom-node"),
-                &path.to_string_lossy(),
-                status.origin_url.as_deref(),
-                status.head_sha.as_deref(),
-                status.branch.as_deref(),
-                status.is_detached,
-                repo_has_tracked_local_changes(&status),
-            )?;
-            if !matches.iter().any(|existing| existing.id == repo.id) {
-                matches.push(repo);
-            }
+        let repo = state.db.upsert_repo(
+            &installation.id,
+            RepoKind::CustomNode,
+            path.file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("custom-node"),
+            &path.to_string_lossy(),
+            status.origin_url.as_deref(),
+            status.head_sha.as_deref(),
+            status.branch.as_deref(),
+            status.is_detached,
+            repo_has_tracked_local_changes(&status),
+        )?;
+        if !matches.iter().any(|existing| existing.id == repo.id) {
+            matches.push(repo);
         }
     }
 
@@ -3278,7 +3141,7 @@ async fn create_checkpoint_if_needed(
     state: &AppState,
     installation: &Installation,
     repo: &ManagedRepo,
-    tracked_state: Option<&TrackedRepoState>,
+    incoming_head: Option<&str>,
     operation_id: &str,
     strategy: &DirtyRepoStrategy,
 ) -> AppResult<RepoCheckpoint> {
@@ -3290,20 +3153,13 @@ async fn create_checkpoint_if_needed(
         .ok_or_else(|| AppError::Git("repository has no HEAD".to_string()))?;
 
     if status.is_dirty && matches!(strategy, DirtyRepoStrategy::Abort) {
-        let tracked_state = tracked_state.ok_or_else(|| {
+        let incoming_head = incoming_head.ok_or_else(|| {
             AppError::Conflict(
-                "tracked target state is required for abort-strategy dirtiness preflight"
+                "an incoming revision is required for abort-strategy dirtiness preflight"
                     .to_string(),
             )
         })?;
-        preflight_abort_strategy_for_tracked_state(
-            state,
-            installation,
-            repo,
-            tracked_state,
-            &status,
-        )
-        .await?;
+        preflight_abort_strategy(path, incoming_head, &status).await?;
     }
 
     let operation = state
@@ -3359,6 +3215,7 @@ async fn create_checkpoint_if_needed(
         .ok_or_else(|| AppError::Db("failed to reload checkpoint".to_string()))
 }
 
+/// Checks out a base target which is already fetched.
 async fn apply_resolved_target(
     state: &AppState,
     app: &AppHandle,
@@ -3367,36 +3224,13 @@ async fn apply_resolved_target(
     resolved: &ResolvedTarget,
 ) -> AppResult<()> {
     let path = Path::new(&repo.local_path);
-    log_operation(
-        state,
-        app,
-        operation_id,
-        "fetch",
-        "info",
-        format!("fetching {}", resolved.summary_label),
-    );
     match resolved.target_kind {
         TargetKind::Pr => {
-            let pr_number = resolved
-                .pr_number
-                .ok_or_else(|| AppError::Github("missing PR number".to_string()))?;
-            // Fetch into FETCH_HEAD first. The generated checkout branch may
-            // already be checked out, and PR heads may be force-pushed.
-            let refspec = format!("pull/{pr_number}/head");
-            fetch_refspec(path, "origin", &refspec).await?;
-            log_operation(
-                state,
-                app,
-                operation_id,
-                "checkout",
-                "info",
-                format!("switching to {}", resolved.checkout_ref),
-            );
-            switch_branch(path, &resolved.checkout_ref, Some("FETCH_HEAD")).await?;
-            reset_hard(path, "FETCH_HEAD").await?;
+            return Err(AppError::Conflict(
+                "a pull request cannot be used as a tracked base".to_string(),
+            ));
         }
         TargetKind::Branch | TargetKind::DefaultBranch => {
-            fetch_origin(path).await?;
             let remote_ref = format!("origin/{}", resolved.checkout_ref);
             log_operation(
                 state,
@@ -3410,7 +3244,6 @@ async fn apply_resolved_target(
             reset_hard(path, &remote_ref).await?;
         }
         TargetKind::Tag | TargetKind::Commit => {
-            fetch_origin(path).await?;
             log_operation(
                 state,
                 app,
@@ -3423,7 +3256,6 @@ async fn apply_resolved_target(
             reset_hard(path, &resolved.checkout_ref).await?;
         }
         TargetKind::NamedRef => {
-            fetch_origin(path).await?;
             let remote_ref = format!("origin/{}", resolved.checkout_ref);
             switch_branch(path, &resolved.checkout_ref, Some(&remote_ref)).await?;
             reset_hard(path, &remote_ref).await?;
@@ -3873,8 +3705,10 @@ enum ManagedPythonOverrideMode {
 fn should_reassert_managed_kitchen_override(
     repo_kind: &RepoKind,
     mode: ManagedPythonOverrideMode,
+    ran_dependency_steps: bool,
 ) -> bool {
-    mode == ManagedPythonOverrideMode::Immediate
+    ran_dependency_steps
+        && mode == ManagedPythonOverrideMode::Immediate
         && matches!(repo_kind, RepoKind::Core | RepoKind::CustomNode)
 }
 
@@ -3945,12 +3779,17 @@ async fn maybe_sync_dependencies_with_override_mode(
         plan.clone()
     };
 
-    let dependency_result = if protected_plan.steps.is_empty() {
-        Ok(())
-    } else {
+    let has_dependency_steps = !protected_plan.steps.is_empty();
+    let dependency_result = if has_dependency_steps {
         execute_dependency_sync(&protected_plan).await
+    } else {
+        Ok(())
     };
-    let override_result = if should_reassert_managed_kitchen_override(&repo.kind, override_mode) {
+    let override_result = if should_reassert_managed_kitchen_override(
+        &repo.kind,
+        override_mode,
+        has_dependency_steps,
+    ) {
         reassert_managed_kitchen_override_if_needed(state, app, operation_id, installation).await
     } else {
         Ok(())
@@ -4382,6 +4221,10 @@ async fn collect_manager_custom_node_items(
 ) -> AppResult<Vec<ManagerRegistryCustomNode>> {
     let discovered_custom_nodes =
         discover_custom_node_repos_best_effort(state, installation).await?;
+    let discovered_paths = discovered_custom_nodes
+        .iter()
+        .map(|repo| repo.local_path.as_str())
+        .collect::<HashSet<_>>();
 
     let mut tracking_managed_dirs: HashMap<String, Vec<String>> = HashMap::new();
     let mut present_non_git_dirs: HashMap<String, Vec<String>> = HashMap::new();
@@ -4408,13 +4251,16 @@ async fn collect_manager_custom_node_items(
                     let Some(dir_name) = path.file_name().and_then(|value| value.to_str()) else {
                         continue;
                     };
+                    let path_string = path.to_string_lossy().to_string();
+                    if discovered_paths.contains(path_string.as_str()) {
+                        continue;
+                    }
                     let has_tracking = path.join(".tracking").is_file();
                     let has_git = has_git_marker(&path);
                     let key = dir_name.to_ascii_lowercase();
                     if has_git && is_git_repo(&path).await {
                         continue;
                     }
-                    let path_string = path.to_string_lossy().to_string();
                     if has_tracking {
                         tracking_managed_dirs
                             .entry(key)
@@ -4438,6 +4284,14 @@ async fn collect_manager_custom_node_items(
         }
     }
 
+    let remote_aliases = state
+        .manager_registry
+        .remote_aliases(
+            discovered_custom_nodes
+                .iter()
+                .filter_map(|repo| repo.canonical_remote.as_deref().and_then(canonicalize_remote)),
+        )
+        .await;
     let mut installed_by_remote: HashMap<String, Option<ManagedRepo>> = HashMap::new();
     for repo in discovered_custom_nodes {
         if let Some(remote) = repo
@@ -4445,8 +4299,7 @@ async fn collect_manager_custom_node_items(
             .as_deref()
             .and_then(canonicalize_remote)
         {
-            let remote_aliases = state.manager_registry.remote_aliases(&remote).await;
-            for alias in remote_aliases {
+            for alias in remote_aliases.get(&remote).cloned().unwrap_or_default() {
                 match installed_by_remote.entry(alias) {
                     Entry::Vacant(slot) => {
                         slot.insert(Some(repo.clone()));
@@ -5850,6 +5703,14 @@ async fn execute_install_or_patch_custom_node(
         )
         .await?;
         let custom_nodes_dir = PathBuf::from(&installation.custom_nodes_dir);
+        log_operation(
+            state,
+            app,
+            operation_id,
+            "preflight",
+            "info",
+            "checking whether the repository is already installed",
+        );
         let existing_repo_match =
             find_existing_custom_node_repo_by_remote(state, installation, &resolved).await?;
         if let (Some(requested), Some(repo)) = (
@@ -9865,19 +9726,28 @@ mod kitchen_management_tests {
     fn managed_python_override_policy_is_immediate_only_for_single_python_repo_ops() {
         assert!(should_reassert_managed_kitchen_override(
             &RepoKind::Core,
-            ManagedPythonOverrideMode::Immediate
+            ManagedPythonOverrideMode::Immediate,
+            true
         ));
         assert!(should_reassert_managed_kitchen_override(
             &RepoKind::CustomNode,
-            ManagedPythonOverrideMode::Immediate
+            ManagedPythonOverrideMode::Immediate,
+            true
         ));
         assert!(!should_reassert_managed_kitchen_override(
             &RepoKind::Core,
-            ManagedPythonOverrideMode::Deferred
+            ManagedPythonOverrideMode::Deferred,
+            true
         ));
         assert!(!should_reassert_managed_kitchen_override(
             &RepoKind::Kitchen,
-            ManagedPythonOverrideMode::Immediate
+            ManagedPythonOverrideMode::Immediate,
+            true
+        ));
+        assert!(!should_reassert_managed_kitchen_override(
+            &RepoKind::CustomNode,
+            ManagedPythonOverrideMode::Immediate,
+            false
         ));
     }
 
