@@ -26,6 +26,7 @@ use crate::git::{
     validate_custom_node_dir_name, FetchedPullRequest, RepoStatus,
     StackStep, StackSynthesis,
 };
+use crate::github::GithubClient;
 use crate::models::*;
 use crate::stack::validate_overlay_stack;
 use crate::state::AppState;
@@ -1119,7 +1120,7 @@ fn sequential_stack_conflict_message(conflict: &SequentialStackConflict) -> Stri
 
 
 async fn refresh_stale_overlay_snapshot(
-    state: &AppState,
+    github: &GithubClient,
     path: &Path,
     overlay: &TrackedPrOverlay,
     incoming_head: &str,
@@ -1134,8 +1135,7 @@ async fn refresh_stale_overlay_snapshot(
         // A stored branch name can become obsolete when a PR is retargeted.
         // Verify current GitHub metadata before reconstructing from a remote
         // branch: the wrong branch can include unrelated upstream changes.
-        let fresh = state
-            .github
+        let fresh = github
             .resolve_target(&overlay.source_input, Some(&overlay.pr_base_repo_url), Some(path))
             .await
             .map_err(|error| AppError::Conflict(format!(
@@ -1187,7 +1187,7 @@ enum StackPreparation {
 /// without changing the checkout. Applying the result needs no further fetch or
 /// merge, so the applied revisions are the verified revisions.
 async fn prepare_tracked_stack(
-    state: &AppState,
+    github: &GithubClient,
     repo: &ManagedRepo,
     tracked_state: &TrackedRepoState,
     base: ResolvedTarget,
@@ -1242,7 +1242,7 @@ async fn prepare_tracked_stack(
                 overlay.pr_number
             ));
             refresh_stale_overlay_snapshot(
-                state,
+                github,
                 path,
                 overlay,
                 &pull_request_head_ref(overlay.pr_number),
@@ -1388,7 +1388,7 @@ async fn preview_tracked_state_application(
 
     let mut conflict_files = Vec::new();
     if !enabled_overlays.is_empty() {
-        match prepare_tracked_stack(state, repo, tracked_state, base_resolved, &|_| {}).await {
+        match prepare_tracked_stack(&state.github, repo, tracked_state, base_resolved, &|_| {}).await {
             Ok(StackPreparation::Conflict(conflict)) => {
                 conflict_files.extend(conflict.files.clone());
                 warnings.push(sequential_stack_conflict_message(&conflict));
@@ -2402,7 +2402,7 @@ async fn apply_repo_tracking_state_with_override_mode(
     ));
     let base = resolve_existing_base_target(state, installation, repo, tracked_state).await?;
     let prepared =
-        match prepare_tracked_stack(state, repo, tracked_state, base, &log_preflight).await? {
+        match prepare_tracked_stack(&state.github, repo, tracked_state, base, &log_preflight).await? {
             StackPreparation::Ready(prepared) => prepared,
             StackPreparation::Conflict(conflict) => {
                 return Err(AppError::Conflict(sequential_stack_conflict_message(

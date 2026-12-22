@@ -145,8 +145,7 @@ const NETWORK_GIT_ENV: &[(&str, &str)] = &[
 ];
 
 fn network_git_limit(args: &[String]) -> Option<Duration> {
-    let config_args = args.chunks(2).take_while(|pair| pair[0] == "-c").count() * 2;
-    let minutes = match args.get(config_args)?.as_str() {
+    let minutes = match args.first()?.as_str() {
         "ls-remote" => 3,
         "fetch" => 30,
         "clone" | "submodule" => 60,
@@ -355,28 +354,36 @@ pub struct FetchedPullRequest {
 /// Runs the same fetch as [`fetch_origin`] and also fetches the head and
 /// GitHub test-merge refs of the given PRs over the same connection.
 ///
-/// The additional refspecs are passed as configuration because refspecs on the
-/// command line would replace the configured branch refspecs. A PR without a
+/// Refspecs on the command line replace the configured refspecs, so the
+/// configured ones are repeated. Passing the PR refspecs as `-c` configuration
+/// instead is not possible: Git applies it to submodule fetches too. A PR without a
 /// head ref fails the fetch. The pattern for the test merge can match nothing,
 /// because GitHub removes that ref when a PR closes or has conflicts.
 pub async fn fetch_origin_with_pull_requests(
     path: &Path,
     pr_numbers: &[u64],
 ) -> AppResult<Vec<FetchedPullRequest>> {
-    let mut args = Vec::new();
-    for number in pr_numbers {
-        for refspec in [
-            format!("+refs/pull/{number}/head:{}", pull_request_head_ref(*number)),
-            format!(
-                "+refs/pull/{number}/merge*:{}*",
-                pull_request_merge_ref(*number)
-            ),
-        ] {
-            args.push("-c".to_string());
-            args.push(format!("remote.origin.fetch={refspec}"));
-        }
+    if pr_numbers.is_empty() {
+        fetch_origin(path).await?;
+        return Ok(Vec::new());
     }
-    args.extend(["fetch", "--prune", "--tags", "origin"].map(ToOwned::to_owned));
+    let mut args = ["fetch", "--prune", "--tags", "origin"]
+        .map(ToOwned::to_owned)
+        .to_vec();
+    let configured = run_git_allow_fail(path, &["config", "--get-all", "remote.origin.fetch"])
+        .await?
+        .unwrap_or_default();
+    args.extend(configured.lines().map(ToOwned::to_owned));
+    for number in pr_numbers {
+        args.push(format!(
+            "+refs/pull/{number}/head:{}",
+            pull_request_head_ref(*number)
+        ));
+        args.push(format!(
+            "+refs/pull/{number}/merge*:{}*",
+            pull_request_merge_ref(*number)
+        ));
+    }
     run_git_owned(path, &args).await?;
     record_overlay_snapshots(path, pr_numbers).await
 }
@@ -391,9 +398,6 @@ async fn record_overlay_snapshots(
     path: &Path,
     pr_numbers: &[u64],
 ) -> AppResult<Vec<FetchedPullRequest>> {
-    if pr_numbers.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut args = vec![
         "for-each-ref".to_string(),
         "--format=%(refname) %(objectname) %(parent)".to_string(),
@@ -1637,16 +1641,154 @@ mod tests {
         assert_eq!(local.git(&["branch", "--show-current"]), "main");
     }
 
-    #[test]
-    fn batched_fetch_keeps_the_network_time_limit() {
-        let args = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
-        let limit = network_git_limit(&args(&["fetch", "origin"]));
-        assert!(limit.is_some());
+    #[tokio::test]
+    async fn batched_fetch_updates_changed_submodules_and_prunes_branches() {
+        let (remote, local) = remote_with_pull_requests(&[]);
+        let library = TestRepo::new();
+        library.git(&["init", "-q", "-b", "main"]);
+        library.git(&["config", "user.name", "Test"]);
+        library.git(&["config", "user.email", "test@example.invalid"]);
+        library.git(&["config", "commit.gpgsign", "false"]);
+        commit_file(&library, "library.txt", "one\n");
+        let source = library.path().to_string_lossy().replace('\\', "/");
+        remote.git(&["-c", "protocol.file.allow=always", "submodule", "add", "-q", &source, "lib"]);
+        remote.git(&["commit", "-qm", "add submodule"]);
+        remote.git(&["branch", "removed-later"]);
+        local.git(&["pull", "-q", "--ff-only"]);
+        local.git(&["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]);
+        local.git(&["config", "protocol.file.allow", "always"]);
+        local.git(&["config", "fetch.recurseSubmodules", "true"]);
+        local.git(&["-C", "lib", "config", "protocol.file.allow", "always"]);
+
+        let updated = commit_file(&library, "library.txt", "two\n");
+        remote.git(&["switch", "-q", "--detach", "main"]);
+        remote.git(&["update-index", "--cacheinfo", &format!("160000,{updated},lib")]);
+        remote.git(&["commit", "-qm", "update submodule"]);
+        let head = remote.git(&["rev-parse", "HEAD"]);
+        remote.git(&["update-ref", "refs/pull/3/head", &head]);
+        remote.git(&["branch", "-D", "removed-later"]);
+
+        let fetched = fetch_origin_with_pull_requests(local.path(), &[3]).await.unwrap();
+        assert_eq!(fetched[0].head_sha, head);
+        assert!(local.git_succeeds(&["-C", "lib", "cat-file", "-e", &updated]));
+        assert!(!local.git_succeeds(&["rev-parse", "-q", "--verify", "origin/removed-later"]));
+    }
+
+    const STACK_REMOTE: &str = "https://github.com/example/repo";
+
+    /// Prepares `main` with the given PRs, each marked as enabled or disabled.
+    async fn prepare(local: &TestRepo, overlays: &[(u64, bool)]) -> crate::StackPreparation {
+        let overlays = overlays
+            .iter()
+            .map(|(number, enabled)| {
+                serde_json::json!({
+                    "id": format!("pr-{number}"),
+                    "sourceInput": format!("{STACK_REMOTE}/pull/{number}"),
+                    "canonicalRepoUrl": STACK_REMOTE,
+                    "prNumber": number,
+                    "prBaseRepoUrl": STACK_REMOTE,
+                    "prBaseRef": "main",
+                    "summaryLabel": format!("PR #{number}"),
+                    "position": 0,
+                    "enabled": enabled,
+                })
+            })
+            .collect::<Vec<_>>();
+        let tracked_state: crate::models::TrackedRepoState =
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "base": {
+                    "sourceInput": "main",
+                    "targetKind": "branch",
+                    "canonicalRepoUrl": STACK_REMOTE,
+                    "checkoutRef": "main",
+                    "summaryLabel": "branch main",
+                },
+                "overlays": overlays,
+            }))
+            .unwrap();
+        let repo: crate::models::ManagedRepo = serde_json::from_value(serde_json::json!({
+            "id": "repo",
+            "installationId": "installation",
+            "kind": "custom_node",
+            "displayName": "repo",
+            "localPath": local.path(),
+            "canonicalRemote": STACK_REMOTE,
+            "isDetached": false,
+            "isDirty": false,
+            "createdAt": "",
+            "updatedAt": "",
+        }))
+        .unwrap();
+        let base = crate::models::ResolvedTarget {
+            source_input: "main".to_string(),
+            target_kind: crate::models::TargetKind::Branch,
+            canonical_repo_url: STACK_REMOTE.to_string(),
+            fetch_url: format!("{STACK_REMOTE}.git"),
+            checkout_ref: "main".to_string(),
+            resolved_sha: None,
+            pr_number: None,
+            pr_base_repo_url: None,
+            pr_base_ref: None,
+            pr_head_repo_url: None,
+            pr_head_ref: None,
+            summary_label: "branch main".to_string(),
+            suggested_local_dir_name: "repo".to_string(),
+        };
+        let github = crate::github::GithubClient::new(None).unwrap();
+        crate::prepare_tracked_stack(&github, &repo, &tracked_state, base, &|_| {})
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn prepared_stack_contains_enabled_overlays_and_guards_untracked_files() {
+        let (_remote, local) = remote_with_pull_requests(&[(3, "three.txt"), (4, "four.txt")]);
+        let crate::StackPreparation::Ready(prepared) =
+            prepare(&local, &[(404, false), (3, true)]).await
+        else {
+            panic!("the stack unexpectedly conflicts");
+        };
+        assert_eq!(prepared.pull_requests.iter().map(|pr| pr.number).collect::<Vec<_>>(), [3]);
         assert_eq!(
-            network_git_limit(&args(&["-c", "a=b", "-c", "c=d", "fetch", "origin"])),
-            limit
+            local.git(&["diff", "--name-only", "origin/main", &prepared.head]),
+            "three.txt"
         );
-        assert_eq!(network_git_limit(&args(&["-c", "a=b", "commit"])), None);
+
+        std::fs::write(local.path().join("four.txt"), "local").unwrap();
+        let status = inspect_repo(local.path()).await.unwrap();
+        crate::preflight_abort_strategy(local.path(), &prepared.head, &status).await.unwrap();
+        std::fs::write(local.path().join("three.txt"), "local").unwrap();
+        let status = inspect_repo(local.path()).await.unwrap();
+        let error = crate::preflight_abort_strategy(local.path(), &prepared.head, &status)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("three.txt") && !error.contains("four.txt"));
+    }
+
+    #[tokio::test]
+    async fn prepared_stack_reports_the_conflicting_pull_request_and_its_predecessors() {
+        let (_remote, local) =
+            remote_with_pull_requests(&[(3, "three.txt"), (4, "same.txt"), (5, "same.txt")]);
+        let crate::StackPreparation::Conflict(conflict) =
+            prepare(&local, &[(3, true), (4, true), (5, true)]).await
+        else {
+            panic!("the conflict was not detected");
+        };
+        assert_eq!((conflict.pr_number, conflict.prior_prs), (5, vec![3, 4]));
+        assert_eq!(conflict.files, ["same.txt"]);
+    }
+
+    #[tokio::test]
+    async fn prepared_stack_without_enabled_overlays_is_the_fetched_base() {
+        let (remote, local) = remote_with_pull_requests(&[]);
+        let main = commit_file(&remote, "newer.txt", "newer\n");
+        let crate::StackPreparation::Ready(prepared) = prepare(&local, &[]).await else {
+            panic!("a stack without overlays cannot conflict");
+        };
+        assert_eq!(rev_parse(local.path(), &prepared.head).await.unwrap(), Some(main));
+        assert!(prepared.pull_requests.is_empty());
     }
 
     fn repo_with_retired_submodule() -> (TestRepo, TestRepo, TestRepo) {

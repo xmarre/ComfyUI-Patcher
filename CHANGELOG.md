@@ -3,6 +3,14 @@
 All notable changes to ComfyUI Patcher are documented here. Earlier release notes
 remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patcher/releases) page.
 
+## [Unreleased]
+
+### Changed
+
+- Fetch the tracked base and all enabled PR overlays over one connection when a stack is updated or edited. Previously, the preflight check and the checkout each fetched every PR separately, with two requests per PR.
+- Build and verify the overlay stack once and check out that exact result, instead of merging every PR again after the preflight check. A pushed commit can no longer change the stack between the check and the checkout.
+- Update repositories without overlays with one fetch instead of two.
+
 ## [0.1.33] - 2026-12-21
 
 ### Fixed

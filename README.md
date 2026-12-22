@@ -78,7 +78,7 @@ For PR overlays, the app materializes an integration branch such as `patcher/sta
 
 The repository card stages **Stage PR**, enabled/disabled checkboxes, **Up**, **Down**, **Remove**, and **Remove all** locally. These controls do not download sources, change the tracked configuration, or rebuild dependencies. **Apply selection** submits the entire final ordered list in one operation; **Discard changes** restores the currently tracked list. The draft is not persisted across application restarts.
 
-Apply checks that the base and overlay selection have not changed since the edit began, resolves new PR URLs, validates stacked-PR dependencies against the final list, then creates one checkpoint and materializes the target stack. Invalid selections are rejected without applying intermediate states. If materialization subsequently fails, checkpoint recovery attempts to restore the prior checkout and tracked configuration. A failed apply leaves the draft available for correction.
+Apply checks that the base and overlay selection have not changed since the edit began, resolves new PR URLs, and validates stacked-PR dependencies against the final list. It then fetches the base and all enabled PRs once, builds the complete stack in a temporary worktree, creates one checkpoint and checks out the verified result. Invalid selections are rejected without applying intermediate states. If materialization subsequently fails, checkpoint recovery attempts to restore the prior checkout and tracked configuration. A failed apply leaves the draft available for correction.
 
 After upstream merges several overlays, use **Remove all** (or remove the merged entries individually), then **Apply selection** once. If an enabled child depends on a removed PR, also remove or disable that child before applying. **Update**, **Update all**, and base replacement remain separate explicit operations and act on the currently tracked state, not an unapplied draft.
 
@@ -289,7 +289,6 @@ Each mutation creates an operation record and persisted logs. The UI shows:
 
   * `preflight`
   * `checkpoint`
-  * `fetch`
   * `checkout`
   * `dependency_plan`
   * `dependency_sync`
