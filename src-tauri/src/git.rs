@@ -5,13 +5,14 @@ use crate::execution::{
 use crate::models::{DirtyRepoStrategy, RepoActionPreviewCommit, RepoActionPreviewFile};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
 const OVERLAY_BASE_REF_ROOT: &str = "refs/patcher/overlay-bases";
 const OVERLAY_HEAD_REF_ROOT: &str = "refs/patcher/overlay-heads";
-const OVERLAY_MERGE_REF_ROOT: &str = "refs/patcher/overlay-merges";
+const PULL_REQUEST_REF_ROOT: &str = "refs/patcher/pull-requests";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoStatus {
@@ -144,7 +145,8 @@ const NETWORK_GIT_ENV: &[(&str, &str)] = &[
 ];
 
 fn network_git_limit(args: &[String]) -> Option<Duration> {
-    let minutes = match args.first()?.as_str() {
+    let config_args = args.chunks(2).take_while(|pair| pair[0] == "-c").count() * 2;
+    let minutes = match args.get(config_args)?.as_str() {
         "ls-remote" => 3,
         "fetch" => 30,
         "clone" | "submodule" => 60,
@@ -323,14 +325,13 @@ fn parse_overlay_pr_number(reference: &str) -> Option<u64> {
     None
 }
 
-fn parse_pull_head_refspec(refspec: &str) -> Option<(u64, &str)> {
-    let (source, destination) = refspec.split_once(':')?;
-    let number = source
-        .strip_prefix("pull/")?
-        .strip_suffix("/head")?
-        .parse()
-        .ok()?;
-    (!destination.trim().is_empty()).then_some((number, destination))
+/// Patcher-owned ref which holds the most recently fetched head of a PR.
+pub fn pull_request_head_ref(pr_number: u64) -> String {
+    format!("refs/patcher/previews/pr-{pr_number}")
+}
+
+fn pull_request_merge_ref(pr_number: u64) -> String {
+    format!("{PULL_REQUEST_REF_ROOT}/{pr_number}/merge")
 }
 
 fn overlay_base_ref(pr_number: u64) -> String {
@@ -341,72 +342,133 @@ fn overlay_head_ref(pr_number: u64) -> String {
     format!("{OVERLAY_HEAD_REF_ROOT}/{pr_number}")
 }
 
-fn overlay_merge_ref(pr_number: u64) -> String {
-    format!("{OVERLAY_MERGE_REF_ROOT}/{pr_number}")
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedPullRequest {
+    pub number: u64,
+    pub head_sha: String,
+    /// Base commit of GitHub's test merge, if that merge is for `head_sha`.
+    pub test_merge_base_sha: Option<String>,
+    /// Whether the stored overlay base snapshot belongs to `head_sha`.
+    pub has_base_snapshot: bool,
 }
 
-async fn clear_overlay_snapshot(path: &Path, pr_number: u64) -> AppResult<()> {
-    for reference in [overlay_base_ref(pr_number), overlay_head_ref(pr_number)] {
-        let _ = run_git_allow_fail(path, &["update-ref", "-d", &reference]).await?;
+/// Runs the same fetch as [`fetch_origin`] and also fetches the head and
+/// GitHub test-merge refs of the given PRs over the same connection.
+///
+/// The additional refspecs are passed as configuration because refspecs on the
+/// command line would replace the configured branch refspecs. A PR without a
+/// head ref fails the fetch. The pattern for the test merge can match nothing,
+/// because GitHub removes that ref when a PR closes or has conflicts.
+pub async fn fetch_origin_with_pull_requests(
+    path: &Path,
+    pr_numbers: &[u64],
+) -> AppResult<Vec<FetchedPullRequest>> {
+    let mut args = Vec::new();
+    for number in pr_numbers {
+        for refspec in [
+            format!("+refs/pull/{number}/head:{}", pull_request_head_ref(*number)),
+            format!(
+                "+refs/pull/{number}/merge*:{}*",
+                pull_request_merge_ref(*number)
+            ),
+        ] {
+            args.push("-c".to_string());
+            args.push(format!("remote.origin.fetch={refspec}"));
+        }
     }
-    Ok(())
+    args.extend(["fetch", "--prune", "--tags", "origin"].map(ToOwned::to_owned));
+    run_git_owned(path, &args).await?;
+    record_overlay_snapshots(path, pr_numbers).await
 }
 
+/// Captures the parents of each fetched test merge. The first parent records
+/// the declared base branch and the second must be exactly the fetched head.
+///
 /// GitHub removes pull/N/merge after a PR closes. A previously captured
-/// snapshot is still authoritative if it names the exact fetched head.
-async fn preserve_matching_overlay_snapshot(
+/// snapshot is still authoritative if it names the exact fetched head. A
+/// snapshot for any other head is deleted.
+async fn record_overlay_snapshots(
     path: &Path,
-    pr_number: u64,
-    fetched_head_sha: &str,
-) -> AppResult<()> {
-    let head = rev_parse(path, &overlay_head_ref(pr_number)).await?;
-    let base = rev_parse(path, &overlay_base_ref(pr_number)).await?;
-    if head.as_deref() != Some(fetched_head_sha) || base.is_none() {
-        clear_overlay_snapshot(path, pr_number).await?;
+    pr_numbers: &[u64],
+) -> AppResult<Vec<FetchedPullRequest>> {
+    if pr_numbers.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let mut args = vec![
+        "for-each-ref".to_string(),
+        "--format=%(refname) %(objectname) %(parent)".to_string(),
+    ];
+    for number in pr_numbers {
+        args.extend([
+            pull_request_head_ref(*number),
+            pull_request_merge_ref(*number),
+            overlay_base_ref(*number),
+            overlay_head_ref(*number),
+        ]);
+    }
+    let listing = run_git_owned(path, &args).await?;
+    let refs = listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?, fields.collect::<Vec<_>>()))
+        })
+        .collect::<HashMap<_, _>>();
+    let commit = |reference: &str| refs.get(reference).and_then(|fields| fields.first().copied());
+
+    let mut pull_requests = Vec::with_capacity(pr_numbers.len());
+    for &number in pr_numbers {
+        let base_ref = overlay_base_ref(number);
+        let head_ref = overlay_head_ref(number);
+        let head_sha = commit(&pull_request_head_ref(number)).ok_or_else(|| {
+            AppError::Conflict(format!("cannot resolve the fetched head of PR #{number}"))
+        })?;
+        let test_merge_base_sha = match refs.get(pull_request_merge_ref(number).as_str()) {
+            Some(fields) => match fields.as_slice() {
+                [_, base, head] if *head == head_sha => Some(*base),
+                _ => None,
+            },
+            None => None,
+        };
+        let stored = (commit(&base_ref), commit(&head_ref));
+        let has_base_snapshot = if let Some(base_sha) = test_merge_base_sha {
+            if stored != (Some(base_sha), Some(head_sha)) {
+                run_git(path, &["update-ref", &base_ref, base_sha]).await?;
+                run_git(path, &["update-ref", &head_ref, head_sha]).await?;
+            }
+            true
+        } else if stored.0.is_some() && stored.1 == Some(head_sha) {
+            true
+        } else {
+            for (reference, value) in [(&base_ref, stored.0), (&head_ref, stored.1)] {
+                if value.is_some() {
+                    run_git(path, &["update-ref", "-d", reference]).await?;
+                }
+            }
+            false
+        };
+        pull_requests.push(FetchedPullRequest {
+            number,
+            head_sha: head_sha.to_string(),
+            test_merge_base_sha: test_merge_base_sha.map(ToOwned::to_owned),
+            has_base_snapshot,
+        });
+    }
+    Ok(pull_requests)
 }
 
-async fn capture_overlay_snapshot(
-    path: &Path,
-    remote: &str,
-    pr_number: u64,
-    fetched_head_ref: &str,
-) -> AppResult<()> {
-    let Some(fetched_head_sha) = rev_parse(path, fetched_head_ref).await? else {
-        clear_overlay_snapshot(path, pr_number).await?;
-        return Ok(());
-    };
-
-    let merge_ref = overlay_merge_ref(pr_number);
-    let merge_refspec = format!("pull/{pr_number}/merge:{merge_ref}");
-    if run_git(path, &["fetch", "--force", remote, &merge_refspec])
-        .await
-        .is_err()
-    {
-        preserve_matching_overlay_snapshot(path, pr_number, &fetched_head_sha).await?;
+/// Moves the local `patcher/pr-N` branches to the already fetched PR heads.
+async fn update_pull_request_branches(path: &Path, pr_numbers: &[u64]) -> AppResult<()> {
+    if pr_numbers.is_empty() {
         return Ok(());
     }
-
-    let merge_head_expr = format!("{merge_ref}^2");
-    let merge_base_expr = format!("{merge_ref}^1");
-    let Some(merge_head_sha) = rev_parse(path, &merge_head_expr).await? else {
-        preserve_matching_overlay_snapshot(path, pr_number, &fetched_head_sha).await?;
-        return Ok(());
-    };
-    let Some(base_head_sha) = rev_parse(path, &merge_base_expr).await? else {
-        preserve_matching_overlay_snapshot(path, pr_number, &fetched_head_sha).await?;
-        return Ok(());
-    };
-    if merge_head_sha != fetched_head_sha {
-        preserve_matching_overlay_snapshot(path, pr_number, &fetched_head_sha).await?;
-        return Ok(());
-    }
-
-    let base_ref = overlay_base_ref(pr_number);
-    let head_ref = overlay_head_ref(pr_number);
-    run_git(path, &["update-ref", &base_ref, &base_head_sha]).await?;
-    run_git(path, &["update-ref", &head_ref, &fetched_head_sha]).await?;
+    let mut args = ["fetch", "--force", "--no-tags", "--no-recurse-submodules", "."]
+        .map(ToOwned::to_owned)
+        .to_vec();
+    args.extend(pr_numbers.iter().map(|number| {
+        format!("{}:refs/heads/patcher/pr-{number}", pull_request_head_ref(*number))
+    }));
+    run_git_owned(path, &args).await?;
     Ok(())
 }
 
@@ -624,9 +686,16 @@ pub async fn preview_merge_conflicts(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SequentialMergePreview {
-    Clean { synthetic_commit: String },
-    Conflicts { files: Vec<String> },
+pub enum StackSynthesis {
+    Clean { commit: String },
+    Conflicts { overlay_index: usize, files: Vec<String> },
+}
+
+/// One step of a stack: the ref to apply and its commit message.
+#[derive(Debug, Clone)]
+pub struct StackStep {
+    pub head_ref: String,
+    pub message: String,
 }
 
 async fn remove_temporary_worktree(
@@ -657,14 +726,14 @@ fn combine_preview_cleanup_error(primary: AppError, cleanup: AppError) -> AppErr
     ))
 }
 
-async fn with_temporary_preview_worktree<F, Fut>(
+async fn with_temporary_preview_worktree<T, F, Fut>(
     path: &Path,
     current_head: &str,
     operation: F,
-) -> AppResult<SequentialMergePreview>
+) -> AppResult<T>
 where
     F: FnOnce(PathBuf) -> Fut,
-    Fut: std::future::Future<Output = AppResult<()>>,
+    Fut: std::future::Future<Output = AppResult<T>>,
 {
     let parent = path.parent().ok_or_else(|| {
         AppError::Git("repository path has no parent for temporary preflight worktree".to_string())
@@ -694,20 +763,7 @@ where
         return Err(error);
     }
 
-    let operation_result = operation(absolute_worktree.clone()).await;
-    let result = match operation_result {
-        Ok(()) => run_git(&absolute_worktree, &["rev-parse", "HEAD"])
-            .await
-            .map(|synthetic_commit| SequentialMergePreview::Clean { synthetic_commit }),
-        Err(operation_error) => match unmerged_paths(&absolute_worktree).await {
-            Ok(files) if !files.is_empty() => Ok(SequentialMergePreview::Conflicts { files }),
-            Ok(_) => Err(operation_error),
-            Err(paths_error) => Err(AppError::Git(format!(
-                "{operation_error}; additionally failed to inspect unmerged paths: {paths_error}"
-            ))),
-        },
-    };
-
+    let result = operation(absolute_worktree.clone()).await;
     let cleanup =
         remove_temporary_worktree(path, &relative_worktree, &absolute_worktree).await;
     match (result, cleanup) {
@@ -720,19 +776,35 @@ where
     }
 }
 
-pub async fn preview_sequential_merge(
+/// Builds the complete stack on `base_head` in one temporary worktree.
+///
+/// The managed checkout is not changed. The resulting commit is the exact stack
+/// to check out, so a verified stack does not have to be merged a second time.
+pub async fn synthesize_stack(
     path: &Path,
-    current_head: &str,
-    incoming_head: &str,
-) -> AppResult<SequentialMergePreview> {
-    let incoming_head = incoming_head.to_string();
-    with_temporary_preview_worktree(path, current_head, move |worktree| async move {
-        merge_no_ff(
-            &worktree,
-            &incoming_head,
-            "comfyui-patcher sequential merge preview",
-        )
-        .await
+    base_head: &str,
+    steps: &[StackStep],
+    on_step: &(dyn Fn(usize) + Send + Sync),
+) -> AppResult<StackSynthesis> {
+    with_temporary_preview_worktree(path, base_head, |worktree| async move {
+        for (overlay_index, step) in steps.iter().enumerate() {
+            on_step(overlay_index);
+            if let Err(error) = merge_no_ff(&worktree, &step.head_ref, &step.message).await {
+                return match unmerged_paths(&worktree).await {
+                    Ok(files) if !files.is_empty() => Ok(StackSynthesis::Conflicts {
+                        overlay_index,
+                        files,
+                    }),
+                    Ok(_) => Err(error),
+                    Err(paths_error) => Err(AppError::Git(format!(
+                        "{error}; additionally failed to inspect unmerged paths: {paths_error}"
+                    ))),
+                };
+            }
+        }
+        Ok(StackSynthesis::Clean {
+            commit: run_git(&worktree, &["rev-parse", "HEAD"]).await?,
+        })
     })
     .await
 }
@@ -817,26 +889,6 @@ pub async fn apply_overlay_delta(
     )
     .await?;
     Ok(())
-}
-
-pub async fn preview_sequential_overlay(
-    path: &Path,
-    current_head: &str,
-    declared_base_head: &str,
-    incoming_head: &str,
-) -> AppResult<SequentialMergePreview> {
-    let declared_base_head = declared_base_head.to_string();
-    let incoming_head = incoming_head.to_string();
-    with_temporary_preview_worktree(path, current_head, move |worktree| async move {
-        apply_overlay_delta(
-            &worktree,
-            &declared_base_head,
-            &incoming_head,
-            "comfyui-patcher sequential overlay preview",
-        )
-        .await
-    })
-    .await
 }
 
 pub async fn unmerged_paths(path: &Path) -> AppResult<Vec<String>> {
@@ -950,25 +1002,6 @@ pub async fn fetch_refspec(path: &Path, remote: &str, refspec: &str) -> AppResul
     Ok(())
 }
 
-/// Fetches a refspec while allowing its destination ref to move backwards.
-///
-/// This must only be used for patcher-owned generated refs. Pull request heads
-/// can be force-pushed, so their cached preview/overlay refs are not guaranteed
-/// to advance by fast-forward.
-///
-/// When the refspec is a GitHub pull-request head, Patcher also snapshots the
-/// current GitHub test-merge parents. The first parent records the PR's declared
-/// base branch state and the second parent must exactly match the fetched PR
-/// head. Overlay materialization consumes that snapshot to derive only the PR
-/// delta and fails closed if it cannot prove the snapshot matches the head.
-pub async fn force_fetch_refspec(path: &Path, remote: &str, refspec: &str) -> AppResult<()> {
-    run_git(path, &["fetch", "--force", remote, refspec]).await?;
-    if let Some((pr_number, fetched_head_ref)) = parse_pull_head_refspec(refspec) {
-        capture_overlay_snapshot(path, remote, pr_number, fetched_head_ref).await?;
-    }
-    Ok(())
-}
-
 pub async fn remote_branches_pointing_at(
     path: &Path,
     remote: &str,
@@ -1051,17 +1084,30 @@ pub async fn merge_no_ff(path: &Path, target: &str, message: &str) -> AppResult<
     Ok(())
 }
 
-pub async fn merge_abort(path: &Path) -> AppResult<()> {
-    run_git(path, &["merge", "--abort"]).await?;
-    Ok(())
-}
-
 pub async fn switch_branch(path: &Path, branch: &str, start_point: Option<&str>) -> AppResult<()> {
     match start_point {
         Some(start) => run_git(path, &["switch", "-C", branch, start]).await?,
         None => run_git(path, &["switch", branch]).await?,
     };
     Ok(())
+}
+
+/// Checks out a synthesized stack on `branch` in one step.
+///
+/// The upstream is informational. Setting it can fail when the configured
+/// refspec does not cover the base branch, so that result is not an error.
+pub async fn checkout_stack(
+    path: &Path,
+    branch: &str,
+    stack_head: &str,
+    upstream: &str,
+    pr_numbers: &[u64],
+) -> AppResult<()> {
+    switch_branch(path, branch, Some(stack_head)).await?;
+    reset_hard(path, stack_head).await?;
+    let upstream_arg = format!("--set-upstream-to={upstream}");
+    let _ = run_git_allow_fail(path, &["branch", &upstream_arg, branch]).await?;
+    update_pull_request_branches(path, pr_numbers).await
 }
 
 pub async fn switch_detached(path: &Path, target: &str) -> AppResult<()> {
@@ -1415,6 +1461,194 @@ mod tests {
         }
     }
 
+    async fn preview_step(
+        path: &Path,
+        base: &str,
+        head_ref: &str,
+    ) -> AppResult<StackSynthesis> {
+        let step = StackStep {
+            head_ref: head_ref.to_string(),
+            message: "preview".to_string(),
+        };
+        synthesize_stack(path, base, &[step], &|_| {}).await
+    }
+
+    /// A remote with GitHub's `refs/pull/N/{head,merge}` layout and a clone.
+    /// Every PR adds or changes the file with the given name on top of `main`.
+    fn remote_with_pull_requests(pull_requests: &[(u64, &str)]) -> (TestRepo, TestRepo) {
+        let remote = TestRepo::new();
+        remote.git(&["init", "-q", "-b", "main"]);
+        remote.git(&["config", "user.name", "Test"]);
+        remote.git(&["config", "user.email", "test@example.invalid"]);
+        remote.git(&["config", "commit.gpgsign", "false"]);
+        commit_file(&remote, "base.txt", "base\n");
+        for (number, file) in pull_requests {
+            remote.git(&["switch", "-q", "--detach", "main"]);
+            commit_file(&remote, file, &format!("{file} from {number}\n"));
+            publish_pull_request(&remote, *number);
+        }
+        remote.git(&["switch", "-q", "main"]);
+
+        let local = TestRepo::new();
+        let source = remote.path().to_string_lossy().replace('\\', "/");
+        local.git(&["clone", "-q", &source, "."]);
+        (remote, local)
+    }
+
+    fn commit_file(repo: &TestRepo, file: &str, content: &str) -> String {
+        std::fs::write(repo.path().join(file), content).unwrap();
+        repo.git(&["add", file]);
+        repo.git(&["commit", "-qm", file]);
+        repo.git(&["rev-parse", "HEAD"])
+    }
+
+    /// Publishes HEAD as the PR head, with a test merge into `main`.
+    fn publish_pull_request(remote: &TestRepo, number: u64) {
+        let head = remote.git(&["rev-parse", "HEAD"]);
+        remote.git(&["update-ref", &format!("refs/pull/{number}/head"), &head]);
+        remote.git(&["switch", "-q", "--detach", "main"]);
+        remote.git(&["merge", "-q", "--no-ff", "-m", "test merge", &head]);
+        remote.git(&["update-ref", &format!("refs/pull/{number}/merge"), "HEAD"]);
+    }
+
+    fn stack_steps(numbers: &[u64]) -> Vec<StackStep> {
+        numbers
+            .iter()
+            .map(|number| StackStep {
+                head_ref: pull_request_head_ref(*number),
+                message: format!("merge PR #{number}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stack_is_applied_offline_after_one_fetch() {
+        let (remote, local) = remote_with_pull_requests(&[(3, "three.txt"), (31, "thirty.txt")]);
+        let main = commit_file(&remote, "newer.txt", "newer\n");
+        remote.git(&["branch", "added-later"]);
+
+        let fetched = fetch_origin_with_pull_requests(local.path(), &[3, 31]).await.unwrap();
+        assert_eq!(fetched.iter().map(|pr| pr.number).collect::<Vec<_>>(), [3, 31]);
+        assert!(fetched.iter().all(|pr| pr.has_base_snapshot && pr.test_merge_base_sha.is_some()));
+        assert_eq!(local.git(&["rev-parse", "origin/main"]), main);
+        assert!(local.git_succeeds(&["rev-parse", "-q", "--verify", "origin/added-later"]));
+
+        local.git(&["remote", "set-url", "origin", "missing-remote"]);
+        let StackSynthesis::Clean { commit } =
+            synthesize_stack(local.path(), &main, &stack_steps(&[3, 31]), &|_| {}).await.unwrap()
+        else {
+            panic!("the stack unexpectedly conflicts");
+        };
+        checkout_stack(local.path(), "patcher/stack", &commit, "origin/main", &[3, 31])
+            .await
+            .unwrap();
+
+        assert_eq!(local.git(&["rev-parse", "patcher/stack"]), commit);
+        assert_eq!(local.git(&["rev-parse", "HEAD~2"]), main);
+        assert_eq!(local.git(&["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/main");
+        for (number, file) in [(3, "three.txt"), (31, "thirty.txt")] {
+            assert!(local.path().join(file).is_file());
+            assert_eq!(
+                local.git(&["rev-parse", &format!("patcher/pr-{number}")]),
+                remote.git(&["rev-parse", &format!("refs/pull/{number}/head")])
+            );
+        }
+        assert!(local.git(&["status", "--porcelain"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn batched_fetch_follows_rewritten_heads_and_removed_test_merges() {
+        let (remote, local) = remote_with_pull_requests(&[(3, "three.txt"), (31, "thirty.txt")]);
+        fetch_origin_with_pull_requests(local.path(), &[3, 31]).await.unwrap();
+
+        // PR 3 closes with an unchanged head. PR 31 is force-pushed and conflicts.
+        remote.git(&["update-ref", "-d", "refs/pull/3/merge"]);
+        remote.git(&["update-ref", "-d", "refs/pull/31/merge"]);
+        remote.git(&["switch", "-q", "--detach", "main"]);
+        let rewritten = commit_file(&remote, "rewritten.txt", "rewritten\n");
+        remote.git(&["update-ref", "refs/pull/31/head", &rewritten]);
+
+        let fetched = fetch_origin_with_pull_requests(local.path(), &[3, 31]).await.unwrap();
+        assert!(fetched[0].has_base_snapshot);
+        assert_eq!(fetched[0].test_merge_base_sha, None);
+        assert_eq!(fetched[1].head_sha, rewritten);
+        assert!(!fetched[1].has_base_snapshot);
+        assert!(rev_parse(local.path(), &overlay_base_ref(31)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_merge_of_an_older_head_is_not_a_base_snapshot() {
+        let (remote, local) = remote_with_pull_requests(&[(3, "three.txt")]);
+        remote.git(&["switch", "-q", "--detach", "refs/pull/3/head"]);
+        let moved = commit_file(&remote, "three.txt", "moved\n");
+        remote.git(&["update-ref", "refs/pull/3/head", &moved]);
+
+        let fetched = fetch_origin_with_pull_requests(local.path(), &[3]).await.unwrap();
+        assert_eq!(fetched[0].head_sha, moved);
+        assert_eq!(fetched[0].test_merge_base_sha, None);
+        assert!(!fetched[0].has_base_snapshot);
+    }
+
+    #[tokio::test]
+    async fn batched_fetch_reports_a_missing_pull_request() {
+        let (_remote, local) = remote_with_pull_requests(&[(3, "three.txt")]);
+        let error = fetch_origin_with_pull_requests(local.path(), &[3, 404]).await.unwrap_err();
+        assert!(error.to_string().contains("refs/pull/404/head"));
+    }
+
+    #[tokio::test]
+    async fn stack_conflict_names_the_conflicting_step_and_keeps_the_checkout() {
+        let (_remote, local) =
+            remote_with_pull_requests(&[(3, "three.txt"), (4, "same.txt"), (5, "same.txt")]);
+        fetch_origin_with_pull_requests(local.path(), &[3, 4, 5]).await.unwrap();
+        let head = local.git(&["rev-parse", "HEAD"]);
+
+        let result =
+            synthesize_stack(local.path(), "origin/main", &stack_steps(&[3, 4, 5]), &|_| {})
+                .await
+                .unwrap();
+        assert_eq!(
+            result,
+            StackSynthesis::Conflicts {
+                overlay_index: 2,
+                files: vec!["same.txt".to_string()]
+            }
+        );
+        assert_eq!(local.git(&["rev-parse", "HEAD"]), head);
+        assert!(local.git(&["status", "--porcelain"]).is_empty());
+        assert_eq!(local.git(&["worktree", "list"]).lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn stack_checkout_does_not_overwrite_untracked_files() {
+        let (_remote, local) = remote_with_pull_requests(&[(3, "three.txt")]);
+        fetch_origin_with_pull_requests(local.path(), &[3]).await.unwrap();
+        let StackSynthesis::Clean { commit } =
+            synthesize_stack(local.path(), "origin/main", &stack_steps(&[3]), &|_| {}).await.unwrap()
+        else {
+            panic!("the stack unexpectedly conflicts");
+        };
+        std::fs::write(local.path().join("three.txt"), "local").unwrap();
+
+        assert!(checkout_stack(local.path(), "patcher/stack", &commit, "origin/main", &[3])
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_to_string(local.path().join("three.txt")).unwrap(), "local");
+        assert_eq!(local.git(&["branch", "--show-current"]), "main");
+    }
+
+    #[test]
+    fn batched_fetch_keeps_the_network_time_limit() {
+        let args = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        let limit = network_git_limit(&args(&["fetch", "origin"]));
+        assert!(limit.is_some());
+        assert_eq!(
+            network_git_limit(&args(&["-c", "a=b", "-c", "c=d", "fetch", "origin"])),
+            limit
+        );
+        assert_eq!(network_git_limit(&args(&["-c", "a=b", "commit"])), None);
+    }
+
     fn repo_with_retired_submodule() -> (TestRepo, TestRepo, TestRepo) {
         let init = |repo: &TestRepo| {
             repo.git(&["init", "-q"]);
@@ -1682,22 +1916,23 @@ mod tests {
         repo.git(&["switch", "--detach", &base]);
         let original_head = repo.git(&["rev-parse", "HEAD"]);
 
-        let first = preview_sequential_merge(repo.path(), &base, &feature_a)
+        let first = preview_step(repo.path(), &base, &feature_a)
             .await
             .unwrap();
         let accumulated = match first {
-            SequentialMergePreview::Clean { synthetic_commit } => synthetic_commit,
-            SequentialMergePreview::Conflicts { files } => {
+            StackSynthesis::Clean { commit: synthetic_commit } => synthetic_commit,
+            StackSynthesis::Conflicts { files, .. } => {
                 panic!("first merge unexpectedly conflicted: {files:?}")
             }
         };
 
-        let second = preview_sequential_merge(repo.path(), &accumulated, &feature_b)
+        let second = preview_step(repo.path(), &accumulated, &feature_b)
             .await
             .unwrap();
         assert_eq!(
             second,
-            SequentialMergePreview::Conflicts {
+            StackSynthesis::Conflicts {
+                overlay_index: 0,
                 files: vec!["file.txt".to_string()]
             }
         );
@@ -1879,12 +2114,16 @@ mod tests {
         let accumulated = repo.git(&["rev-parse", "HEAD"]);
         let original_head = accumulated.clone();
 
-        let preview = preview_sequential_overlay(repo.path(), &accumulated, &base, &feature)
+        repo.git(&["update-ref", &pull_request_head_ref(5), &feature]);
+        repo.git(&["update-ref", &overlay_head_ref(5), &feature]);
+        repo.git(&["update-ref", &overlay_base_ref(5), &base]);
+        let preview = preview_step(repo.path(), &accumulated, &pull_request_head_ref(5))
             .await
             .unwrap();
         assert_eq!(
             preview,
-            SequentialMergePreview::Conflicts {
+            StackSynthesis::Conflicts {
+                overlay_index: 0,
                 files: vec!["file.txt".to_string()]
             }
         );
@@ -2049,13 +2288,13 @@ mod tests {
 
         // GitHub no longer offers pull/39/merge; no overlay snapshot exists.
         assert!(rev_parse(repo.path(), &overlay_base_ref(39)).await.unwrap().is_none());
-        let preview = preview_sequential_merge(repo.path(), &merged_main, "patcher/pr-39")
+        let preview = preview_step(repo.path(), &merged_main, "patcher/pr-39")
             .await
             .unwrap();
         assert_eq!(
             preview,
-            SequentialMergePreview::Clean {
-                synthetic_commit: merged_main.clone()
+            StackSynthesis::Clean {
+                commit: merged_main.clone()
             }
         );
         assert!(diff_name_status(repo.path(), &merged_main, "patcher/pr-39")
@@ -2081,18 +2320,18 @@ mod tests {
         repo.git(&["update-ref", &overlay_base_ref(41), &merged_main]);
         repo.git(&["switch", "--detach", &merged_main]);
 
-        let after_merged = match preview_sequential_merge(repo.path(), &merged_main, "patcher/pr-39")
+        let after_merged = match preview_step(repo.path(), &merged_main, "patcher/pr-39")
             .await
             .unwrap()
         {
-            SequentialMergePreview::Clean { synthetic_commit } => synthetic_commit,
+            StackSynthesis::Clean { commit: synthetic_commit } => synthetic_commit,
             other => panic!("merged PR unexpectedly conflicted: {other:?}"),
         };
         assert!(matches!(
-            preview_sequential_merge(repo.path(), &after_merged, "patcher/pr-41")
+            preview_step(repo.path(), &after_merged, "patcher/pr-41")
                 .await
                 .unwrap(),
-            SequentialMergePreview::Clean { .. }
+            StackSynthesis::Clean { .. }
         ));
         merge_no_ff(repo.path(), "patcher/pr-39", "redundant merged overlay")
             .await
@@ -2162,10 +2401,8 @@ mod tests {
         repo.git(&["update-ref", fetched_head_ref, &head]);
         repo.git(&["update-ref", &overlay_head_ref(39), &head]);
         repo.git(&["update-ref", &overlay_base_ref(39), &base]);
-        // No remote exists: identical to a vanished GitHub test-merge ref.
-        capture_overlay_snapshot(repo.path(), "missing-origin", 39, fetched_head_ref)
-            .await
-            .unwrap();
+        // No fetched test merge exists: GitHub removed the ref.
+        assert!(record_overlay_snapshots(repo.path(), &[39]).await.unwrap()[0].has_base_snapshot);
         assert_eq!(
             rev_parse(repo.path(), &overlay_base_ref(39)).await.unwrap(),
             Some(base.clone())
@@ -2180,9 +2417,7 @@ mod tests {
         repo.git(&["commit", "-m", "force-pushed head"]);
         let changed_head = repo.git(&["rev-parse", "HEAD"]);
         repo.git(&["update-ref", fetched_head_ref, &changed_head]);
-        capture_overlay_snapshot(repo.path(), "missing-origin", 39, fetched_head_ref)
-            .await
-            .unwrap();
+        assert!(!record_overlay_snapshots(repo.path(), &[39]).await.unwrap()[0].has_base_snapshot);
         assert!(rev_parse(repo.path(), &overlay_base_ref(39)).await.unwrap().is_none());
         assert!(rev_parse(repo.path(), &overlay_head_ref(39)).await.unwrap().is_none());
     }
