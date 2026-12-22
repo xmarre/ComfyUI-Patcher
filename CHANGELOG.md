@@ -3,7 +3,7 @@
 All notable changes to ComfyUI Patcher are documented here. Earlier release notes
 remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patcher/releases) page.
 
-## [Unreleased]
+## [0.1.34] - 2026-12-22
 
 ### Changed
 
@@ -17,6 +17,13 @@ remain available on the [GitHub Releases](https://github.com/xmarre/ComfyUI-Patc
 ### Fixed
 
 - Do not remember a failed rename lookup for the rest of the session, which could hide an installed copy of a renamed repository.
+
+### Validation and limitations
+
+- [PR #90](https://github.com/xmarre/ComfyUI-Patcher/pull/90) passed Windows and Linux CI. Regression tests cover the shared fetch, stack preparation, changed submodules, untracked files, conflicts, discovery of installed custom nodes and renamed repositories.
+- On Linux, the Git steps for a stack of five PRs took 1.4 seconds instead of 8.2. Timing in a live WSL installation remains unverified.
+- The first custom node installation or registry view in a session still sends one request per installed node to GitHub to recognize renamed repositories.
+- If one enabled PR no longer exists on GitHub, the shared fetch fails for the whole stack.
 
 ## [0.1.33] - 2026-12-21
 
